@@ -41,8 +41,10 @@ CORNER_R = 16
 MAX_CHIPS = 240
 CJK_RE = re.compile(r"^[\u3400-\u9fff]$")
 SW_RESTORE = 9
+SW_SHOW = 5
 ERROR_ALREADY_EXISTS = 183
 WM_DROPFILES = 0x0233
+WM_SHOW_REQUEST = 0x8000 + 1  # WM_APP+1：第二个实例请已运行的窗口出来
 GWLP_WNDPROC = -4
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -1838,6 +1840,13 @@ class App:
                 self._dbg("chain " + " <- ".join(chain))
 
             def proc(h, msg, wparam, lparam):
+                if msg == WM_SHOW_REQUEST:
+                    # 有人又双击了图标：把窗口叫出来，别再开第二个
+                    try:
+                        self.root.after(0, self.show_window)
+                    except Exception:
+                        log_exc()
+                    return 0
                 if msg == WM_DROPFILES:
                     self._dbg("WM_DROPFILES hwnd=%s" % h)
                     try:
@@ -2158,6 +2167,42 @@ def _trace(msg):
         pass
 
 
+def _find_main_window(timeout=0.0):
+    """找已经在跑的主窗口；timeout>0 时最多等这么久（新实例可能还在初始化）。"""
+    deadline = time.time() + timeout
+    while True:
+        try:
+            hwnd = user32.FindWindowW("TkTopLevel", APP_TITLE)
+        except Exception:
+            hwnd = 0
+        if hwnd:
+            return hwnd
+        if time.time() >= deadline:
+            return 0
+        time.sleep(0.1)
+
+
+def _activate_window(hwnd):
+    """把已有窗口叫到前台：先请它自己 deiconify，再兜底抢焦点。"""
+    try:
+        user32.PostMessageW(hwnd, WM_SHOW_REQUEST, 0, 0)
+    except Exception:
+        pass
+    try:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        else:
+            user32.ShowWindow(hwnd, SW_SHOW)
+        user32.BringWindowToTop(hwnd)
+        try:
+            user32.SwitchToThisWindow(hwnd, True)
+        except Exception:
+            pass
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        log_exc()
+
+
 def main():
     if os.environ.get("CLIPBOARDMASTER_DEBUG"):
         import faulthandler
@@ -2173,18 +2218,30 @@ def main():
             pass
     kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
     kernel32.CreateMutexW.restype = wintypes.HANDLE
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     ctypes.set_last_error(0)
     _mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
     err = ctypes.get_last_error()
     exists = err == ERROR_ALREADY_EXISTS
-    hwnd = user32.FindWindowW("TkTopLevel", APP_TITLE)
+    hwnd = _find_main_window()
     _trace("pid=%s mutex=%s err=%s exists=%s hwnd=%s vis=%s" % (
         os.getpid(), _mutex, err, exists, hwnd,
         bool(hwnd) and bool(user32.IsWindowVisible(hwnd))))
-    if exists or (hwnd and user32.IsWindowVisible(hwnd)):
+    if exists or hwnd:
+        # 已经有实例在跑：把它的窗口叫出来，然后自己退出，不留重复进程
+        if not hwnd:
+            hwnd = _find_main_window(6.0)
         if hwnd:
-            user32.ShowWindow(hwnd, SW_RESTORE)
-            user32.SetForegroundWindow(hwnd)
+            _activate_window(hwnd)
         return
     os.makedirs(store.DATA_DIR, exist_ok=True)
     app = App()
