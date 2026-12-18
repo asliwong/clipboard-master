@@ -34,6 +34,9 @@ import theme as theme_mod
 APP_TITLE = "剪贴板助手"
 APP_ID = "ClipboardMaster"
 MUTEX_NAME = "Local\\ClipboardMaster_SingleInstance"
+EVENT_NAME = "Local\\ClipboardMaster_Show"
+EVENT_MODIFY_STATE = 0x0002
+WAIT_OBJECT_0 = 0
 
 ROW_H = 44
 ROW_SNIP = 52
@@ -351,6 +354,7 @@ class App:
         self._wndproc = None
         self._wndprocs = []
         self._drop_hwnd = 0
+        self._show_evt = _show_evt
         self.icon = None
         self.bridge = None
         self.drop_ok = False
@@ -454,7 +458,7 @@ class App:
         self.search_entry.bind("<FocusIn>", self._search_in)
         self.search_entry.bind("<FocusOut>", self._search_out)
         self.search_entry.bind("<Return>", lambda e: None)
-        self.search_entry.bind("<Escape>", lambda e: self.search_var.set(""))
+        self.search_entry.bind("<Escape>", self._search_escape)
 
         # 分组行（仅话术）
         self.groups_canvas = tk.Canvas(self.root, height=36, bd=0, highlightthickness=0)
@@ -539,7 +543,7 @@ class App:
         self.editor = tk.Frame(self.root, bd=0)
 
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
-        self.root.bind("<Escape>", lambda e: (self.close_editor(), self.close_panel(), self.hide_window()))
+        self.root.bind("<Escape>", self._on_escape)
         self.root.bind("<Configure>", self._on_configure)
         self._menu = tk.Menu(self.root, tearoff=0, font=self.f_sm)
 
@@ -600,6 +604,26 @@ class App:
             return
         self.search_var.set("搜索历史")
         self.search_entry.configure(fg=self.t["sub"])
+
+    def _search_escape(self, _e=None):
+        # 只清搜索词，不要顺手把整个窗口收到托盘里
+        self.search_var.set("")
+        self.search_entry.configure(fg=self.t["sub"])
+        return "break"
+
+    def _on_escape(self, _e=None):
+        """Esc 逐层退：先关键辑器 / 设置 / 抽屉，都关着才收窗口。"""
+        if self._editor_open:
+            self.close_editor()
+            return "break"
+        if self._panel_open:
+            self.close_panel()
+            return "break"
+        if self._drawer_open:
+            self.close_drawer()
+            return "break"
+        self.hide_window()
+        return "break"
 
     def _search_in(self, _e):
         if self.search_var.get() == "搜索历史":
@@ -836,6 +860,9 @@ class App:
         key = (path, size)
         if key in self._thumbs:
             return self._thumbs[key]
+        # 缩略图缓存要设上限：历史里几百张图逐个滚过去会一直攒着，内存只涨不落
+        if len(self._thumbs) > 96:
+            self._thumbs.clear()
         try:
             from PIL import Image, ImageTk
             im = Image.open(path)
@@ -886,7 +913,7 @@ class App:
             return
         item = self.items[idx]
         if self.view == "snippets":
-            self.open_editor(item=item)
+            # 话术行不做双击：双击容易误触进编辑器，改/分词/删除统一走右键
             return
         kind = item.get("kind", "text")
         if kind == "text":
@@ -937,6 +964,7 @@ class App:
         m.delete(0, "end")
         if self.view == "snippets":
             m.add_command(label="复制这条话术", command=lambda: self._copy_text(item["text"], "已复制话术"))
+            m.add_command(label="分词（挑词）", command=lambda: self._open_drawer_for(item))
             m.add_command(label="编辑", command=lambda: self.open_editor(item=item))
             m.add_separator()
             m.add_command(label="删除", command=lambda: self._delete_snippet(item))
@@ -1006,11 +1034,15 @@ class App:
 
     def _open_folder(self, item):
         try:
+            import subprocess
             p = item.get("path") or (item.get("paths") or [""])[0]
+            if not p:
+                return
             if os.path.isdir(p):
                 os.startfile(p)
-            elif p:
-                os.system('explorer /select,"%s"' % p)
+            else:
+                # 文件名里可能有引号/空格，交给 list 参数传，别拼字符串给 shell
+                subprocess.Popen(["explorer", "/select," + p])
         except Exception:
             log_exc()
 
@@ -1038,6 +1070,10 @@ class App:
 
     def _delete_snippet(self, item):
         self.snips.delete_item(item.get("id"))
+        if self._drawer_open and self.current_id == item.get("id"):
+            self.current_id = None
+            self.current_text = ""
+            self.close_drawer()
         self.refresh()
 
     def flash(self, msg):
@@ -1070,6 +1106,11 @@ class App:
         return self.f_sm.metrics("linespace") + 12
 
     def _action_click(self):
+        # 抽屉开着时这个位置的按钮是「收起」，任何视图下都先收抽屉，
+        # 不然在话术视图点了只会弹编辑器，抽屉收不掉。
+        if self._drawer_open:
+            self.close_drawer()
+            return
         if self.view == "snippets":
             self.open_editor()
         else:
@@ -1089,11 +1130,12 @@ class App:
 
     def open_drawer(self):
         if not self.current_text:
-            if self.hist.items:
+            # 只允许历史视图兜底：话术视图里兜底会挑到一条跟眼前无关的历史文字
+            if self.view == "history" and self.hist.items:
                 self.current_id = self.hist.items[0].get("id")
                 self.current_text = self.hist.items[0].get("text") or ""
             else:
-                self.flash("先复制一段文字")
+                self.flash("这条没有文字可拆")
                 return
         self._drawer_open = True
         self._dbg("drawer 1 pack")
@@ -1289,6 +1331,7 @@ class App:
         self._editor_new_group = new_group
         self._editor_open = True
         self.close_panel()
+        self.close_drawer()
         self._build_editor()
         self._place_editor()
 
@@ -1304,7 +1347,7 @@ class App:
         head.pack(fill="x", padx=16, pady=(12, 6))
         tk.Label(head, text="编辑话术" if item else "新增话术", font=self.f_sm_b, bg=t["bg"],
                  fg=t["text"], bd=0).pack(side="left")
-        tk.Label(head, text="双击条目也能改", font=self.f_tiny, bg=t["bg"], fg=t["sub"],
+        tk.Label(head, text="话术行右键可改写 / 分词 / 删除", font=self.f_tiny, bg=t["bg"], fg=t["sub"],
                  bd=0).pack(side="left", padx=(8, 0))
 
         def field_row(label, value, width=None):
@@ -1726,6 +1769,7 @@ class App:
 
     def _poll(self):
         changed = False
+        self._check_show_event()
         try:
             while True:
                 snap = self.q.get_nowait()
@@ -1756,6 +1800,17 @@ class App:
             self.refresh()
         self._drop_watch()
         self.root.after(320, self._poll)
+
+    def _check_show_event(self):
+        """第二个实例双击时置位「请出来」事件，这里把它变成一次 show_window。"""
+        h = getattr(self, "_show_evt", None)
+        if not h:
+            return
+        try:
+            if kernel32.WaitForSingleObject(h, 0) == WAIT_OBJECT_0:
+                self.show_window()
+        except Exception:
+            log_exc()
 
     def _prune_media(self):
         try:
@@ -1840,13 +1895,6 @@ class App:
                 self._dbg("chain " + " <- ".join(chain))
 
             def proc(h, msg, wparam, lparam):
-                if msg == WM_SHOW_REQUEST:
-                    # 有人又双击了图标：把窗口叫出来，别再开第二个
-                    try:
-                        self.root.after(0, self.show_window)
-                    except Exception:
-                        log_exc()
-                    return 0
                 if msg == WM_DROPFILES:
                     self._dbg("WM_DROPFILES hwnd=%s" % h)
                     try:
@@ -2104,6 +2152,9 @@ class App:
                     self.toggle_panel()
             elif mode == "snippets":
                 self.set_view("snippets")
+            elif mode == "hide":
+                # 自测用：模拟用户点 × 收进托盘
+                self.hide_window()
             elif mode == "shot":
                 pass
         except Exception:
@@ -2154,6 +2205,7 @@ set_windows_autostart = set_autostart
 
 
 _mutex = None
+_show_evt = None
 
 
 def _trace(msg):
@@ -2182,25 +2234,28 @@ def _find_main_window(timeout=0.0):
         time.sleep(0.1)
 
 
-def _activate_window(hwnd):
-    """把已有窗口叫到前台：先请它自己 deiconify，再兜底抢焦点。"""
-    try:
-        user32.PostMessageW(hwnd, WM_SHOW_REQUEST, 0, 0)
-    except Exception:
-        pass
-    try:
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, SW_RESTORE)
-        else:
-            user32.ShowWindow(hwnd, SW_SHOW)
-        user32.BringWindowToTop(hwnd)
+def _signal_show(timeout=3.0):
+    """第二个实例只干一件事：把「请出来」这个内核事件置上，然后退出。
+
+    以前是往窗口发自定义消息，跨进程把一个 Python 回调叫起来，等于让别人的
+    消息循环替自己执行 Python 代码，实测会撞上 GIL 断言（PyEval_RestoreThread）
+    直接 0xC0000409 闪退。改用命名事件，谁也不用碰谁的消息循环。
+    """
+    deadline = time.time() + timeout
+    while True:
         try:
-            user32.SwitchToThisWindow(hwnd, True)
+            h = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, EVENT_NAME)
         except Exception:
-            pass
-        user32.SetForegroundWindow(hwnd)
-    except Exception:
-        log_exc()
+            h = 0
+        if h:
+            try:
+                kernel32.SetEvent(h)
+            finally:
+                kernel32.CloseHandle(h)
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.1)
 
 
 def main():
@@ -2218,16 +2273,21 @@ def main():
             pass
     kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
     kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL,
+                                      wintypes.LPCWSTR]
+    kernel32.CreateEventW.restype = wintypes.HANDLE
+    kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.OpenEventW.restype = wintypes.HANDLE
+    kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+    kernel32.SetEvent.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
     user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
     user32.FindWindowW.restype = wintypes.HWND
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
     user32.IsWindowVisible.restype = wintypes.BOOL
-    user32.IsIconic.argtypes = [wintypes.HWND]
-    user32.IsIconic.restype = wintypes.BOOL
-    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.ShowWindow.restype = wintypes.BOOL
-    user32.BringWindowToTop.argtypes = [wintypes.HWND]
-    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     ctypes.set_last_error(0)
     _mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
     err = ctypes.get_last_error()
@@ -2237,12 +2297,12 @@ def main():
         os.getpid(), _mutex, err, exists, hwnd,
         bool(hwnd) and bool(user32.IsWindowVisible(hwnd))))
     if exists or hwnd:
-        # 已经有实例在跑：把它的窗口叫出来，然后自己退出，不留重复进程
-        if not hwnd:
-            hwnd = _find_main_window(6.0)
-        if hwnd:
-            _activate_window(hwnd)
+        # 已经有实例在跑：请它自己出来，然后自己退出，不留重复进程
+        ok = _signal_show()
+        _trace("signal show ok=%s" % ok)
         return
+    global _show_evt
+    _show_evt = kernel32.CreateEventW(None, False, False, EVENT_NAME)
     os.makedirs(store.DATA_DIR, exist_ok=True)
     app = App()
     app.run()
