@@ -1487,10 +1487,64 @@ class App:
                                   fg=t["sub"], bd=0, cursor="hand2")
         self.clear_lbl.pack(side="left")
         self.clear_lbl.bind("<Button-1>", lambda e: self._armed_clear())
+        give = tk.Label(r, text="支持一下", font=self.f_tiny, bg=t["bg"], fg=t["accent"],
+                        bd=0, cursor="hand2")
+        give.pack(side="left", padx=(16, 0))
+        give.bind("<Button-1>", lambda e: self._show_donate())
         q = tk.Label(r, text="退出", font=self.f_tiny, bg=t["bg"], fg=t["sub"], bd=0,
                      cursor="hand2")
         q.pack(side="right")
         q.bind("<Button-1>", lambda e: self.quit_app())
+
+    def _show_donate(self):
+        """自愿打赏：不打赏也全功能可用，所以只弹个码，不拦任何操作。"""
+        t = self.t
+        win = tk.Toplevel(self.root)
+        win.title("支持一下")
+        win.configure(bg=t["bg"])
+        win.transient(self.root)
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+
+        wrap = tk.Frame(win, bg=t["bg"])
+        wrap.pack(padx=22, pady=18)
+        tk.Label(wrap, text="请作者喝杯咖啡", font=self.f_sm_b, bg=t["bg"],
+                 fg=t["text"], bd=0).pack()
+        tk.Label(wrap, text="纯自愿，不再解锁任何东西——功能本来就全给了。",
+                 font=self.f_tiny, bg=t["bg"], fg=t["sub"], bd=0).pack(pady=(6, 12))
+
+        base = getattr(sys, "_MEIPASS", None) if getattr(sys, "frozen", False) else None
+        base = base or os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(base, "donate_qr.png")
+        shown = False
+        try:
+            from PIL import Image, ImageTk
+            if os.path.exists(path):
+                im = Image.open(path)
+                im.thumbnail((240, 240))
+                win._qr = ImageTk.PhotoImage(im)
+                tk.Label(wrap, image=win._qr, bg=t["bg"], bd=0).pack()
+                shown = True
+        except Exception:
+            shown = False
+        if not shown:
+            tk.Label(wrap, text="（把 donate_qr.png 放在程序同目录，就显示收款码）",
+                     font=self.f_tiny, bg=t["bg"], fg=t["sub"], bd=0,
+                     wraplength=260, justify="center").pack()
+
+        tk.Label(wrap, text="微信「扫一扫」扫这张码就行。\n一分不给也照用，别有心理负担。",
+                 font=self.f_tiny, bg=t["bg"], fg=t["sub"], bd=0,
+                 justify="center").pack(pady=(12, 0))
+        btn = tk.Label(wrap, text="关闭", font=self.f_tiny, bg=t["bg"], fg=t["accent"],
+                       bd=0, cursor="hand2")
+        btn.pack(pady=(12, 0))
+        btn.bind("<Button-1>", lambda e: win.destroy())
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_width()) // 2
+        y = self.root.winfo_rooty() + 60
+        win.geometry("+%d+%d" % (max(x, 0), max(y, 0)))
+        win.focus_force()
 
     def _fill_lan_box(self):
         t = self.t
