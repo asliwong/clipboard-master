@@ -10,7 +10,15 @@ a = Analysis(
     pathex=['.'],
     binaries=[],
     datas=datas,
-    hiddenimports=['pystray._win32', 'qrcode', 'qrcode.image.pil'],
+    # winrt 是 ocr.py 里 __import__ 动态导入的，PyInstaller 静态分析看不见，必须写死；
+    # winrt-runtime 自带的 hook 会把各分包的 _table.pywinrt 数据文件一并收进去
+    hiddenimports=['pystray._win32', 'qrcode', 'qrcode.image.pil',
+                   'winrt.windows.media.ocr',
+                   'winrt.windows.graphics.imaging',
+                   'winrt.windows.storage.streams',
+                   'winrt.windows.globalization',
+                   'winrt.windows.foundation',
+                   'winrt.windows.foundation.collections'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

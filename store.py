@@ -2,6 +2,7 @@
 """数据层：配置、历史（文本/图片/文件）、话术库。全部 JSON，UTF-8 无 BOM。"""
 import json
 import os
+import shutil
 import threading
 import time
 
@@ -20,16 +21,68 @@ DEFAULTS = {
     "theme": "纸白",
     "start_hidden": False,
     "segment_mode": "smart",
-    "filter_single": True,
+    "filter_single": False,
     "geo": "",
     "view": "history",
     "lan_enabled": False,
     "lan_port": 8765,
     "lan_token": "",
     "keep_media_days": 7,
+    # v5.4.0 功能开关（关了恢复原样）
+    "show_category": True,
+    "show_search": True,
+    "allow_drag_out": True,
+    "pin_desktop": True,
+    "ocr_save_history": True,
+    "check_update": True,   # 启动时后台查 GitHub 新版（可关，关了不联网）
+    "category": "all",
+    "bar_geo": "",
 }
 
+# 分类签：key -> 界面文字。话术库不走这里，独立不变。
+def effective_topmost(data):
+    """窗口是否 always-on-top：只看「置顶显示」(topmost) 开关。
+
+    pin_desktop（钉死桌面）与置顶是两件事：它只保证 Win+D 时不消失，
+    不能让窗口压在普通窗口上面。v5.4.3 把两者 OR 在一起，导致关掉
+    置顶后仍置顶；v5.4.4 起解耦，普通窗口可以盖住只钉桌面的窗口。
+    """
+    return bool((data or {}).get("topmost", True))
+
+
+CATEGORIES = (("all", "全部"), ("text", "文字"), ("image", "图片"),
+              ("files", "文件"), ("fav", "收藏"))
+
+
+def filter_items(items, category="all", query=""):
+    """按分类 + 搜索词过滤历史。搜索匹配文字内容与文件路径（含文件名），
+    多个词以空格分隔、全部命中才算（AND），大小写不敏感。"""
+    out = list(items or [])
+    if category == "fav":
+        out = [it for it in out if it.get("fav")]
+    elif category in ("text", "image", "files"):
+        out = [it for it in out if it.get("kind", "text") == category]
+    terms = (query or "").strip().lower().split()
+    if terms:
+        def hay(it):
+            parts = [it.get("text") or ""]
+            parts.extend(it.get("paths") or [])
+            if it.get("path"):
+                parts.append(it["path"])
+            return "\n".join(parts).lower()
+        out = [it for it in out if all(t in hay(it) for t in terms)]
+    return out
+
+
 DEFAULT_GROUPS = ["地址", "报价", "车型", "贷款"]
+
+
+def _backup_corrupt(path):
+    try:
+        if os.path.exists(path):
+            shutil.copy2(path, path + ".corrupt-%s" % time.strftime("%Y%m%d%H%M%S"))
+    except OSError:
+        pass
 
 
 def _dump(path, obj):
@@ -63,7 +116,7 @@ class Config:
 
 
 class History:
-    """item: {id, kind: text|image|files, text, path, w, h, paths, ts, fav, src}"""
+    """item: {id, kind: text|image|files, text, path, w, h, paths, ts, fav, pinned, src}"""
 
     def __init__(self, path=None, media_dir=None):
         self.path = path or HISTORY_FILE
@@ -99,7 +152,7 @@ class History:
         except FileNotFoundError:
             pass
         except Exception:
-            pass
+            _backup_corrupt(self.path)
 
     def save(self):
         with self._lock:
@@ -123,13 +176,16 @@ class History:
                 self.items.pop(idx)
                 it["ts"] = item["ts"]
                 self.items.insert(0, it)
+                self.save()
                 return it
         item["id"] = self.next_id
         self.next_id += 1
         self.items.insert(0, item)
         if len(self.items) > max_items:
             keep = self.items[:max_items]
-            favs = [it for it in self.items[max_items:] if it.get("fav")]
+            # 超上限自动裁剪时，收藏和钉住的都不删
+            favs = [it for it in self.items[max_items:]
+                    if it.get("fav") or it.get("pinned")]
             self.items = keep + favs
         self.save()
         return item
@@ -139,19 +195,19 @@ class History:
         if not text:
             return None
         return self._insert({"kind": "text", "text": text, "ts": time.time(),
-                             "fav": False, "src": src}, max_items)
+                             "fav": False, "pinned": False, "src": src}, max_items)
 
     def add_image(self, pil_img, max_items=300, src="pc", caption=None):
         if pil_img is None:
             return None
         os.makedirs(self.media_dir, exist_ok=True)
-        name = "img_%s_%03d.png" % (time.strftime("%Y%m%d_%H%M%S"), int(time.time() * 1000) % 1000)
+        name = "img_%s_%s.png" % (time.strftime("%Y%m%d_%H%M%S"), __import__("secrets").token_hex(4))
         path = os.path.join(self.media_dir, name)
         pil_img.convert("RGB").save(path, "PNG")
         w, h = pil_img.size
         return self._insert({"kind": "image", "path": path, "w": w, "h": h,
                              "text": caption or ("图片 %d×%d" % (w, h)),
-                             "ts": time.time(), "fav": False, "src": src}, max_items)
+                             "ts": time.time(), "fav": False, "pinned": False, "src": src}, max_items)
 
     def add_files(self, paths, max_items=300, src="pc"):
         paths = [p for p in (paths or []) if p]
@@ -160,22 +216,38 @@ class History:
         base = os.path.basename(paths[0])
         text = base if len(paths) == 1 else "%s 等 %d 个文件" % (base, len(paths))
         return self._insert({"kind": "files", "paths": paths, "text": text,
-                             "ts": time.time(), "fav": False, "src": src}, max_items)
+                             "ts": time.time(), "fav": False, "pinned": False, "src": src}, max_items)
 
     # ---- 维护
+    def set_pinned(self, item_id, pinned):
+        for it in self.items:
+            if it.get("id") == item_id:
+                it["pinned"] = bool(pinned)
+                self.save()
+                return True
+        return False
+
     def delete(self, item_id):
+        # 钉住 = 不删：单条删除也拦下，先取消钉住才能删
+        if any(it.get("id") == item_id and it.get("pinned") for it in self.items):
+            return False
         doomed = [it for it in self.items if it.get("id") == item_id]
         self.items = [it for it in self.items if it.get("id") != item_id]
         for it in doomed:
             self._drop_media(it)
         self.save()
+        return True
 
     def clear(self, keep_fav=False, drop_media=True):
-        doomed = [it for it in self.items if not (keep_fav and it.get("fav"))]
-        self.items = [it for it in self.items if keep_fav and it.get("fav")]
+        # 钉住的在任何清空下都保留；keep_fav 再额外保留收藏
+        def keep(it):
+            return bool(it.get("pinned")) or (keep_fav and bool(it.get("fav")))
+        doomed = [it for it in self.items if not keep(it)]
+        self.items = [it for it in self.items if keep(it)]
         if drop_media:
             for it in doomed:
                 self._drop_media(it)
+        self.save()
 
     def _drop_media(self, item):
         if item.get("kind") != "image" or not item.get("path"):
@@ -190,6 +262,7 @@ class History:
 
     def prune_media(self, keep_days=7):
         """清掉不再被引用、且超过保留期的图片文件。"""
+        # 仍被历史引用的图不清——钉住的图片自然在内，7 天清理碰不到它
         referenced = {os.path.abspath(it["path"]) for it in self.items
                       if it.get("kind") == "image" and it.get("path")}
         if not os.path.isdir(self.media_dir):
@@ -236,6 +309,7 @@ class Snippets:
         except FileNotFoundError:
             self.groups = [{"name": g, "items": []} for g in DEFAULT_GROUPS]
         except Exception:
+            _backup_corrupt(self.path)
             self.groups = [{"name": g, "items": []} for g in DEFAULT_GROUPS]
 
     def _fix_ids(self):

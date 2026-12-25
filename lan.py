@@ -5,6 +5,7 @@
 手机浏览器打开二维码里的地址，粘贴文字或选图片，点发送，电脑端立刻收到。
 """
 import base64
+import hmac
 import io
 import json
 import os
@@ -208,12 +209,12 @@ class Bridge:
 
             def _token_ok(self):
                 path = self.path.split("?", 1)[0]
-                if path.startswith("/t/") and path[3:].strip("/") == bridge.token:
+                if path.startswith("/t/") and hmac.compare_digest(path[3:].strip("/"), bridge.token):
                     return True
                 q = self.path.split("?", 1)[1] if "?" in self.path else ""
                 for part in q.split("&"):
                     if part.startswith("k="):
-                        return part[2:] == bridge.token
+                        return hmac.compare_digest(part[2:], bridge.token)
                 return False
 
             def do_GET(self):
@@ -235,13 +236,15 @@ class Bridge:
                     return self._bad(404, "not found")
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
-                    raw = self.rfile.read(min(length, 24 * 1024 * 1024))
+                    if length > 24 * 1024 * 1024:
+                        return self._bad(413, "too large")
+                    raw = self.rfile.read(length)
                     data = json.loads(raw.decode("utf-8"))
                 except Exception:
                     return self._bad(400, "bad json")
                 kind = data.get("type")
                 if kind == "text":
-                    text = (data.get("text") or "").strip()
+                    text = (data.get("text") or "").strip()[:200000]
                     if not text:
                         return self._bad(400, "empty")
                     bridge.on_payload({"kind": "text", "text": text, "src": "phone"})
@@ -250,6 +253,7 @@ class Bridge:
                     try:
                         img = base64.b64decode(data.get("data") or "")
                         from PIL import Image
+                        Image.MAX_IMAGE_PIXELS = 50_000_000
                         pil = Image.open(io.BytesIO(img))
                         pil.load()
                     except Exception:

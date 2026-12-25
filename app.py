@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-剪贴板助手 v5「纸白」
+剪贴板助手 v5.4.5「纸白」
 桌面常驻剪贴板：历史 / 话术库 / 图片与文件中转 / 手机局域网推送。
 
 产品决策
@@ -21,17 +21,22 @@ import sys
 import threading
 import time
 import traceback
+import webbrowser
 from ctypes import wintypes
 
 import tkinter as tk
 from tkinter import filedialog, font as tkfont
 
 import clip
+import dragout
 import lan
+import ocr as ocr_mod
 import store
 import theme as theme_mod
+import updater
 
 APP_TITLE = "剪贴板助手"
+APP_VERSION = "5.4.5"
 APP_ID = "ClipboardMaster"
 MUTEX_NAME = "Local\\ClipboardMaster_SingleInstance"
 EVENT_NAME = "Local\\ClipboardMaster_Show"
@@ -41,12 +46,14 @@ WAIT_OBJECT_0 = 0
 ROW_H = 44
 ROW_SNIP = 52
 CORNER_R = 16
-MAX_CHIPS = 240
+MAX_CHIPS = 1000
 CJK_RE = re.compile(r"^[\u3400-\u9fff]$")
 SW_RESTORE = 9
 SW_SHOW = 5
 ERROR_ALREADY_EXISTS = 183
 WM_DROPFILES = 0x0233
+WM_SYSCOMMAND = 0x0112
+SC_MINIMIZE = 0xF020
 WM_SHOW_REQUEST = 0x8000 + 1  # WM_APP+1：第二个实例请已运行的窗口出来
 GWLP_WNDPROC = -4
 
@@ -87,6 +94,12 @@ user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintyp
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
 user32.PostMessageW.restype = wintypes.BOOL
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+user32.SetWindowPos.restype = wintypes.BOOL
+HWND_TOPMOST = ctypes.c_void_p(-1)
+HWND_NOTOPMOST = ctypes.c_void_p(-2)
+SWP_NOSIZE_NOMOVE_NOACTIVATE = 0x0001 | 0x0002 | 0x0010  # SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE
 
 WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
                              ctypes.c_size_t, ctypes.c_ssize_t)
@@ -150,47 +163,98 @@ def _get_jieba():
         return _jieba or None
 
 
+# 标点一律保留成独立词块，任何设置都不滤掉：挑词复制时标点不能丢。
+_PUNCT = set("，。！？、；：·…—～「」『』《》〈〉【】〔〕（）()[]{}<>\"\'“”‘’.,!?;:|/\\@#¥$%^*+=~`_-")
+_OPEN_PUNCT = set("「『《〈【〔（([{\"“‘")
+_CLOSE_PUNCT = set("」』》〉】〕）)]}.,!?;:，。！？、；：%”’")
+
+
+def _is_punct(tok):
+    return bool(tok) and all(ch in _PUNCT for ch in tok)
+
+
 def segment_simple(text):
-    pattern = (r"[A-Za-z]+(?:['’\-][A-Za-z]+)*"
-               r"|\d+(?:[.,:/]\d+)*"
+    pattern = (r"https?://[^\s，。！？、；：「」『』《》【】（）]+"
+               r"|[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"
+               r"|1[3-9]\d(?:[ \-]?\d){9}"
+               r"|[A-Za-z]+(?:['’\-][A-Za-z]+)*"
+               r"|\d{4}-\d{1,2}-\d{1,2}"
+               r"|\d+(?:[.,:/]\d+)*(?:%|‰)?"
                r"|[\u3400-\u9fff]"
                r"|[^\sA-Za-z0-9\u3400-\u9fff]")
     return re.findall(pattern, text)
 
 
-def segment(text, mode="smart", filter_single=True, limit=MAX_CHIPS):
-    text = text or ""
-    if mode == "smart":
-        jb = _get_jieba()
-        tokens = jb.lcut(text) if jb is not None else segment_simple(text)
-    else:
-        tokens = segment_simple(text)
-    out = []
-    for tok in tokens:
-        tok = tok.strip()
-        if not tok:
+def _split_punct(tok):
+    """jieba 有时把词和标点粘在一起（如「你好。」），拆开让标点独立成块。
+    网址/邮箱/小数/时间这类内部带标点的整体不拆。"""
+    if "://" in tok or "@" in tok or re.fullmatch(r"[\d.,:/%\-]+", tok):
+        return [tok]
+    parts, buf = [], ""
+    for i, ch in enumerate(tok):
+        # I'm / 2026-12-25 这类词内撇号、连字符不拆
+        if ch in "'\u2019-" and 0 < i < len(tok) - 1 and tok[i-1].isalnum() and tok[i+1].isalnum():
+            buf += ch
             continue
-        if filter_single and len(tok) == 1:
-            if mode == "simple":
-                if re.match(r"[^\w\u3400-\u9fff]", tok):
+        if ch in _PUNCT:
+            if buf:
+                parts.append(buf); buf = ""
+            parts.append(ch)
+        else:
+            buf += ch
+    if buf:
+        parts.append(buf)
+    return parts or [tok]
+
+
+def segment(text, mode="smart", filter_single=False, limit=MAX_CHIPS):
+    """filter_single 只过滤单个汉字/字母，标点永远保留（用户需要标点）。
+    换行保留成独立词块（"\n" / "\n\n"），复制时段落不丢；上限 1000 块。"""
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    out = []
+    for chunk in re.split(r"(\n+)", text):
+        if not chunk:
+            continue
+        if chunk.strip("\n") == "":
+            out.append(chunk)
+            if len(out) >= limit:
+                return out
+            continue
+        if mode == "smart":
+            jb = _get_jieba()
+            raw = jb.lcut(chunk) if jb is not None else segment_simple(chunk)
+        else:
+            raw = segment_simple(chunk)
+        for tok in raw:
+            for piece in _split_punct(tok.strip()):
+                if not piece:
                     continue
-            elif not re.match(r"[0-9A-Za-z]", tok):
-                continue
-        out.append(tok)
-        if len(out) >= limit:
-            break
+                if (filter_single and len(piece) == 1 and not _is_punct(piece)
+                        and not piece.isdigit()):
+                    continue
+                out.append(piece)
+                if len(out) >= limit:
+                    return out
     return out
 
 
 def join_tokens(words):
     buf = ""
     for w in words:
-        if not buf:
-            buf = w
+        if not w:
             continue
-        if re.match(r"[^\w]", w[0]) or re.match(r"[^\w]", buf[-1]):
+        if w.strip("\n") == "" and "\n" in w:
+            buf += w  # 换行词块原样拼回，不加空格
+            continue
+        if not buf or buf.endswith("\n"):
             buf += w
-        elif CJK_RE.match(buf[-1]) and CJK_RE.match(w[0]):
+            continue
+        # 标点贴前词、开括号贴后词、中英/中数之间不加空格，其余英文词间加空格
+        if _is_punct(w) or buf[-1] in _OPEN_PUNCT:
+            buf += w
+        elif CJK_RE.match(buf[-1]) or CJK_RE.match(w[0]):
+            buf += w
+        elif buf[-1].isdigit() or w[0].isdigit():
             buf += w
         else:
             buf += " " + w
@@ -215,7 +279,7 @@ class IconButton(tk.Canvas):
         self._draw()
 
     def set_palette(self, t):
-        self.palette = {"text": t["text"], "sub": t["sub"], "bg": t["bar"], "hover": t["soft"]}
+        self.palette = {"text": t["text"], "sub": t["sub"], "bg": t["bg"], "hover": t["soft"]}
         self._draw()
 
     def _enter(self, _e):
@@ -235,7 +299,9 @@ class IconButton(tk.Canvas):
         else:
             self.configure(bg=p["bg"])
         c = p["sub"] if not self.hover else p["text"]
-        if self.kind == "close":
+        if self.kind == "bar":
+            self.create_line(7, s / 2, s - 7, s / 2, fill=c, width=1.6)
+        elif self.kind == "close":
             self.create_line(9, 9, s - 9, s - 9, fill=c, width=1.4)
             self.create_line(s - 9, 9, 9, s - 9, fill=c, width=1.4)
         else:
@@ -326,6 +392,16 @@ class App:
 
         self.view = self.cfg.data.get("view") if self.cfg.data.get("view") in ("history", "snippets") else "history"
         self.group = None
+        cat = self.cfg.data.get("category")
+        self.category = cat if cat in dict(store.CATEGORIES) else "all"
+        self._press = None            # 列表按下待判定：单击复制还是拖出
+        self._suppress_release = False
+        self._last_double = (0.0, -1)
+        self._collapsed = False       # 是否收起成细横条
+        self._intentionally_hidden = False  # 主动收进托盘（区别于 Win+D 最小化）
+        self.bar = None
+        self.bar_lbl = None
+        self._bar_drag = None
         self.items = []
         self.row_h = ROW_H
         self._hover_row = -1
@@ -338,6 +414,9 @@ class App:
         self._drag_sel = None
         self._cut_time = 0.0
         self._drawer_open = False
+        self._ocr_busy = False
+        self._update_info = None      # {'tag','url'}，查到新版才有
+        self._update_dismissed = False
         self._panel_open = False
         self._editor_open = False
         self._clear_armed = 0.0
@@ -381,6 +460,8 @@ class App:
         self.root.after(120, self._apply_round)
         self.root.after(180, self._prune_media)
         self.root.after(260, self._poll)
+        if self.cfg.data.get("check_update", True):
+            threading.Thread(target=self._check_update_bg, daemon=True).start()
 
     # ---------- 构建
     def _pick_font(self):
@@ -411,7 +492,7 @@ class App:
 
         self.alpha_target = float(self.cfg.data.get("opacity", 1.0))
         try:
-            self.root.attributes("-topmost", bool(self.cfg.data.get("topmost", True)))
+            self.root.attributes("-topmost", store.effective_topmost(self.cfg.data))
             self.root.attributes("-alpha", self.alpha_target)
         except Exception:
             pass
@@ -438,6 +519,8 @@ class App:
         self.btn_close.pack(side="right", padx=(0, 6))
         self.btn_more = IconButton(self.header, "more", self.toggle_panel)
         self.btn_more.pack(side="right")
+        self.btn_bar = IconButton(self.header, "bar", self.collapse_to_bar)
+        self.btn_bar.pack(side="right")
         for w in (self.header, self.title_lbl):
             w.bind("<ButtonPress-1>", self._drag_start)
             w.bind("<B1-Motion>", self._drag_move)
@@ -445,9 +528,24 @@ class App:
         self.hair_top = tk.Frame(self.root, height=1, bd=0)
         self.hair_top.pack(fill="x")
 
+        # 新版提示条：平时不占位，查到新版才 pack 出来；点文字打开 Release 页，× 本次关掉
+        self.update_wrap = tk.Frame(self.root, bd=0)
+        self.update_lbl = tk.Label(self.update_wrap, text="", font=self.f_sm_b,
+                                   bd=0, cursor="hand2", anchor="w")
+        self.update_lbl.pack(side="left", padx=(16, 0), pady=7)
+        self.update_lbl.bind("<Button-1>", lambda e: self._open_update_page())
+        self.update_close = tk.Label(self.update_wrap, text="×", font=self.f_ui,
+                                     bd=0, cursor="hand2", padx=6)
+        self.update_close.pack(side="right", padx=(0, 8))
+        self.update_close.bind("<Button-1>", lambda e: self._dismiss_update())
+
         # 搜索（仅历史）
         self.search_wrap = tk.Frame(self.root, bd=0)
         self.search_var = tk.StringVar()
+        self.search_clear = tk.Label(self.search_wrap, text="×", font=self.f_ui, bd=0,
+                                     cursor="hand2", padx=4)
+        self.search_clear.pack(side="right")
+        self.search_clear.bind("<Button-1>", lambda e: self._search_clear())
         self.search_entry = tk.Entry(self.search_wrap, textvariable=self.search_var, bd=0,
                                      relief="flat", font=self.f_ui, highlightthickness=0,
                                      insertwidth=1)
@@ -459,6 +557,11 @@ class App:
         self.search_entry.bind("<FocusOut>", self._search_out)
         self.search_entry.bind("<Return>", lambda e: None)
         self.search_entry.bind("<Escape>", self._search_escape)
+
+        # 分类签（仅历史）：全部/文字/图片/文件/收藏
+        self.cat_canvas = tk.Canvas(self.root, height=34, bd=0, highlightthickness=0)
+        self.cat_canvas.bind("<Button-1>", self._category_click)
+        self.cat_canvas.bind("<Configure>", lambda e: self._draw_categories())
 
         # 分组行（仅话术）
         self.groups_canvas = tk.Canvas(self.root, height=36, bd=0, highlightthickness=0)
@@ -473,7 +576,9 @@ class App:
         self.list_canvas.pack(fill="both", expand=True)
         self.list_wrap.bind("<Configure>", lambda e: self._relayout())
         self.list_canvas.bind("<Configure>", lambda e: self.render())
-        self.list_canvas.bind("<Button-1>", self._list_click)
+        self.list_canvas.bind("<ButtonPress-1>", self._list_press)
+        self.list_canvas.bind("<B1-Motion>", self._list_motion)
+        self.list_canvas.bind("<ButtonRelease-1>", self._list_release)
         self.list_canvas.bind("<Double-Button-1>", self._list_double)
         self.list_canvas.bind("<Button-3>", self._list_right)
         self.list_canvas.bind("<Motion>", self._list_hover)
@@ -559,13 +664,14 @@ class App:
         self.root.configure(bg=t["bg"])
         for w in (self.header, self.title_lbl, self.tab_wrap, self.search_wrap,
                   self.list_wrap, self.drawer, self.drawer_head, self.drawer_foot,
-                  self.status, self.groups_canvas):
+                  self.status, self.groups_canvas, self.cat_canvas):
             w.configure(bg=t["bg"])
         for w in (self.hair_top, self.hair_bottom, self.search_rule):
             w.configure(bg=t["line"])
         self.tab_hist.configure(bg=t["bg"])
         self.tab_snip.configure(bg=t["bg"])
         self.search_entry.configure(bg=t["bg"], fg=t["text"], insertbackground=t["accent"])
+        self.search_clear.configure(bg=t["bg"], fg=t["sub"])
         self.list_canvas.configure(bg=t["bg"])
         self.groups_canvas.configure(bg=t["bg"])
         self.drawer_line.configure(bg=t["line"])
@@ -574,6 +680,9 @@ class App:
         self.drawer_fold.configure(bg=t["bg"], fg=t["sub"])
         self.chip_canvas.configure(bg=t["bg"])
         self.status_lbl.configure(bg=t["bg"], fg=t["sub"])
+        self.update_wrap.configure(bg=t["soft"])
+        self.update_lbl.configure(bg=t["soft"], fg=t["accent"])
+        self.update_close.configure(bg=t["soft"], fg=t["sub"])
         self.btn_action.configure(bg=t["bg"], fg=t["accent"])
         self.btn_copy_sel.configure(bg=t["bg"], fg=t["accent"])
         for b in (self.btn_all, self.btn_none):
@@ -581,7 +690,10 @@ class App:
         self.grip.configure(bg=t["bg"])
         self.btn_close.set_palette(t)
         self.btn_more.set_palette(t)
+        self.btn_bar.set_palette(t)
+        self._theme_bar()
         self._sync_tabs()
+        self._draw_categories()
         self._search_placeholder(force=True)
         self._draw_groups()
         self.render()
@@ -604,6 +716,12 @@ class App:
             return
         self.search_var.set("搜索历史")
         self.search_entry.configure(fg=self.t["sub"])
+
+    def _search_clear(self):
+        self.search_var.set("")
+        self._search_placeholder(force=True)
+        self.search_entry.focus_set()
+        self.refresh()
 
     def _search_escape(self, _e=None):
         # 只清搜索词，不要顺手把整个窗口收到托盘里
@@ -655,13 +773,57 @@ class App:
 
     def _layout_view(self):
         self.btn_action.configure(text="挑词" if self.view == "history" else "＋ 新增")
+        self.groups_canvas.pack_forget()
+        self.search_wrap.pack_forget()
+        self.cat_canvas.pack_forget()
         if self.view == "history":
-            self.groups_canvas.pack_forget()
-            self.search_wrap.pack(fill="x", padx=16, pady=(9, 8), before=self.list_wrap)
+            show_search = bool(self.cfg.data.get("show_search", True))
+            show_cat = bool(self.cfg.data.get("show_category", True))
+            if show_search:
+                self.search_wrap.pack(fill="x", padx=16,
+                                      pady=(9, 2 if show_cat else 8),
+                                      before=self.list_wrap)
+            if show_cat:
+                self.cat_canvas.pack(fill="x", padx=14,
+                                     pady=(2 if show_search else 9, 6),
+                                     before=self.list_wrap)
+                self._draw_categories()
         else:
-            self.search_wrap.pack_forget()
             self.groups_canvas.pack(fill="x", padx=14, pady=(9, 6), before=self.list_wrap)
             self._draw_groups()
+
+    # ---------- 分类签
+    def _draw_categories(self):
+        cv = getattr(self, "cat_canvas", None)
+        if cv is None:
+            return
+        t = self.t
+        cv.delete("all")
+        cv.configure(bg=t["bg"])
+        self._cat_boxes = []
+        x, y = 0, 4
+        for key, label in store.CATEGORIES:
+            on = key == self.category
+            wpx = self.f_sm.measure(label) + 20
+            box = (x, y, x + wpx, y + 26)
+            round_rect(cv, box[0], box[1], box[2], box[3], 13,
+                       fill=t["soft"] if on else t["bg"],
+                       outline=t["soft"] if on else t["line"], width=1)
+            cv.create_text(x + wpx / 2, y + 13, text=label, font=self.f_sm,
+                           fill=t["accent"] if on else t["sub"])
+            self._cat_boxes.append((box, key))
+            x += wpx + 6
+
+    def _category_click(self, e):
+        for box, key in getattr(self, "_cat_boxes", []):
+            if box[0] <= e.x <= box[2] and box[1] <= e.y <= box[3]:
+                if key != self.category:
+                    self.category = key
+                    self.cfg.data["category"] = key
+                    self.cfg.save()
+                    self._draw_categories()
+                    self.refresh()
+                return
 
     def set_group(self, name):
         self.group = name
@@ -704,14 +866,13 @@ class App:
     # ---------- 数据刷新
     def refresh(self):
         if self.view == "history":
-            q = self.search_var.get().strip().lower()
-            if q == "搜索历史":
-                q = ""
-            src = self.hist.items
-            if q:
-                src = [it for it in src if q in (it.get("text") or "").lower()
-                       or q in " ".join(it.get("paths") or []).lower()]
-            self.items = list(src)
+            q = ""
+            if self.cfg.data.get("show_search", True):
+                q = self.search_var.get().strip()
+                if q == "搜索历史":
+                    q = ""
+            cat = self.category if self.cfg.data.get("show_category", True) else "all"
+            self.items = store.filter_items(self.hist.items, cat, q)
             self.row_h = ROW_H
         else:
             self.items = self.snips.all_items(self.group)
@@ -803,9 +964,14 @@ class App:
         ts = time.strftime("%H:%M", time.localtime(item.get("ts", time.time())))
         time_w = self.f_tiny.measure(ts) + 6
         star_w = 12 if item.get("fav") else 0
-        shown = self._ellipsize(self.f_ui, text, w - x_text - 22 - time_w - star_w)
+        pin_w = 14 if item.get("pinned") else 0
+        shown = self._ellipsize(self.f_ui, text,
+                                w - x_text - 22 - time_w - star_w - pin_w)
         cv.create_text(x_text, mid, text=shown, anchor="w", font=self.f_ui,
                        fill=t["text"] if cur else mix(t["text"], t["bg"], 0.14), tags=(tag,))
+        if pin_w:
+            cv.create_text(w - 16 - time_w - star_w - 2, mid, text="钉", anchor="e",
+                           font=self.f_tiny, fill=t["accent"], tags=(tag,))
         if star_w:
             cv.create_text(w - 16 - time_w - 2, mid, text="★", anchor="e", font=self.f_tiny,
                            fill=t["accent"], tags=(tag,))
@@ -892,11 +1058,69 @@ class App:
         return idx if 0 <= idx < len(self.items) else -1
 
     # ---------- 交互
-    def _list_click(self, e):
+    def _list_press(self, e):
         idx = self._row_at(e)
         if idx < 0:
+            self._press = None
             return
-        item = self.items[idx]
+        # 双击的第二下若也走 press，别让松手再复制一遍
+        when, didx = self._last_double
+        if idx == didx and time.time() - when < 0.6:
+            self._press = None
+            self._suppress_release = True
+            return
+        self._suppress_release = False
+        self._press = {"idx": idx, "item": self.items[idx],
+                       "x": e.x_root, "y": e.y_root}
+
+    def _list_motion(self, e):
+        press = self._press
+        if not press or not self.cfg.data.get("allow_drag_out", True):
+            return
+        if not dragout.exceeds_threshold(press["x"], press["y"],
+                                         e.x_root, e.y_root):
+            return
+        item = press["item"]
+        self._press = None
+        self._suppress_release = True  # 这次松手是放下拖拽，不是单击
+        self._drag_out_item(item)
+
+    def _drag_out_item(self, item):
+        if self.view == "history":
+            self.current_id = item.get("id")
+            self.current_text = item.get("text") or ""
+            self.render()
+            self.root.update_idletasks()
+        payload = dragout.build_payload(item)
+        if payload is None:
+            self.flash("原文件不在了，拖不出去")
+            return
+        try:
+            result = dragout.drag_out(payload)
+        except Exception:
+            # 拖出不可用/失败：回退复制，不崩溃
+            log_exc()
+            if self.view == "snippets":
+                self._copy_text(item.get("text") or "", "拖出没成功，已复制，可粘贴")
+            else:
+                self._copy_item(item, "拖出没成功，已复制，可粘贴")
+            return
+        if result == "drop":
+            self.flash("已拖出")
+
+    def _list_release(self, e):
+        if self._suppress_release:
+            self._suppress_release = False
+            self._press = None
+            return
+        press, self._press = self._press, None
+        if not press:
+            return
+        if self._row_at(e) != press["idx"]:
+            return  # 按住滑到别的行/外面松手，不复制
+        self._list_click_item(press["item"])
+
+    def _list_click_item(self, item):
         if self.view == "snippets":
             self._copy_text(item["text"], "已复制话术")
             return
@@ -911,6 +1135,9 @@ class App:
         idx = self._row_at(e)
         if idx < 0:
             return
+        self._last_double = (time.time(), idx)
+        self._press = None
+        self._suppress_release = True
         item = self.items[idx]
         if self.view == "snippets":
             # 话术行不做双击：双击容易误触进编辑器，改/分词/删除统一走右键
@@ -973,13 +1200,21 @@ class App:
             if item.get("kind") == "text":
                 m.add_command(label="挑词复制", command=lambda: self._open_drawer_for(item))
             else:
+                if item.get("kind") == "image":
+                    m.add_command(label="识别文字并挑词（炸开）",
+                                  command=lambda: self._ocr_item(item))
                 m.add_command(label="打开", command=lambda: self._open_item(item))
                 m.add_command(label="打开所在文件夹", command=lambda: self._open_folder(item))
             m.add_command(label="收藏 / 取消收藏", command=lambda: self._toggle_fav(item))
+            m.add_command(label="取消钉住" if item.get("pinned") else "钉住（不自动删）",
+                          command=lambda: self._toggle_pin(item))
             m.add_separator()
-            m.add_command(label="删除这条", command=lambda: self._delete_item(item))
-            m.add_command(label="清空（保留收藏）", command=lambda: self._clear_history(True))
-            m.add_command(label="清空全部", command=lambda: self._clear_history(False))
+            m.add_command(label="删除这条（先取消钉住）" if item.get("pinned") else "删除这条",
+                          command=lambda: self._delete_item(item))
+            m.add_command(label="清空（保留收藏和钉住）",
+                          command=lambda: self._clear_history(True))
+            m.add_command(label="清空全部（钉住保留）",
+                          command=lambda: self._clear_history(False))
         try:
             m.tk_popup(e.x_root, e.y_root)
         finally:
@@ -1051,7 +1286,16 @@ class App:
         self.hist.save()
         self.render()
 
+    def _toggle_pin(self, item):
+        pinned = not item.get("pinned")
+        self.hist.set_pinned(item.get("id"), pinned)
+        self.render()
+        self.flash("已钉住，自动清理不会删它" if pinned else "已取消钉住")
+
     def _delete_item(self, item):
+        if item.get("pinned"):
+            self.flash("这条钉住了，先取消钉住再删")
+            return
         self.hist.delete(item.get("id"))
         self.hist.save()
         if self.current_id == item.get("id"):
@@ -1060,13 +1304,17 @@ class App:
         self.refresh()
 
     def _clear_history(self, keep_fav):
+        had_pin = any(it.get("pinned") for it in self.hist.items)
         self.hist.clear(keep_fav=keep_fav)
         self.hist.save()
         self.current_id = None
         self.current_text = ""
         self.close_drawer()
         self.refresh()
-        self.flash("已清空（保留收藏）" if keep_fav else "已清空")
+        note = "已清空（保留收藏）" if keep_fav else "已清空"
+        if had_pin:
+            note += "，钉住的保留"
+        self.flash(note)
 
     def _delete_snippet(self, item):
         self.snips.delete_item(item.get("id"))
@@ -1091,6 +1339,9 @@ class App:
                 extra.append("%d 图" % imgs)
             if files:
                 extra.append("%d 文件" % files)
+            pinned = sum(1 for it in self.hist.items if it.get("pinned"))
+            if pinned:
+                extra.append("%d 钉住" % pinned)
             if extra:
                 txt += " · " + " · ".join(extra)
             if self.cfg.data.get("pause"):
@@ -1100,6 +1351,9 @@ class App:
         else:
             txt = "%d 条话术" % len(self.items)
         self.status_lbl.configure(text=txt, fg=self.t["sub"])
+        if getattr(self, "bar_lbl", None) is not None:
+            self.bar_lbl.configure(
+                text="剪贴板助手 · %d 条 · 点我展开" % len(self.hist.items))
 
     # ---------- 挑词
     def _chip_h(self):
@@ -1128,6 +1382,52 @@ class App:
         self.render()
         self.open_drawer()
 
+    def _ocr_item(self, item):
+        """图片右键「识别文字并挑词」：后台 OCR，识别完进挑词抽屉炸开。"""
+        if self._ocr_busy:
+            self.flash("正在识别上一张，稍等一下")
+            return
+        path = item.get("path") or ""
+        self._ocr_busy = True
+        self.flash("正在识别图片文字…")
+
+        def work():
+            try:
+                text = ocr_mod.recognize_image_text(path)
+                err = None
+            except ocr_mod.OcrError as e:
+                text, err = "", str(e)
+            except Exception:
+                log_exc()
+                text, err = "", "识别失败，这张图可能太模糊或没有文字"
+
+            def done():
+                self._ocr_busy = False
+                if err:
+                    self.flash(err)
+                    return
+                saved = False
+                self.current_id = item.get("id")
+                if self.cfg.data.get("ocr_save_history", True):
+                    self.hist.add_text(text, int(self.cfg.data.get("max_items", 300)),
+                                       src="ocr")
+                    for it in self.hist.items:
+                        if it.get("kind") == "text" and it.get("text") == text.strip():
+                            self.current_id = it.get("id")
+                            saved = True
+                            break
+                self.current_text = text
+                self.refresh()
+                self.open_drawer()
+                note = "识别出 %d 个字，点词块挑着复制" % len(text)
+                if saved:
+                    note += "；已存入历史"
+                self.flash(note)
+
+            self._post(done)
+
+        threading.Thread(target=work, daemon=True).start()
+
     def open_drawer(self):
         if not self.current_text:
             # 只允许历史视图兜底：话术视图里兜底会挑到一条跟眼前无关的历史文字
@@ -1144,7 +1444,7 @@ class App:
         self._dbg("drawer 2 segment")
         self.tokens = segment(self.current_text,
                               mode=self.cfg.data.get("segment_mode", "smart"),
-                              filter_single=bool(self.cfg.data.get("filter_single", True)))
+                              filter_single=bool(self.cfg.data.get("filter_single", False)))
         self._dbg("drawer 3 tokens=%s" % len(self.tokens))
         self.chips = []
         self.sel = set()
@@ -1188,7 +1488,8 @@ class App:
         padx, h = 20, self._chip_h()
         x, y, idx = 10, 4, 0
         for word in self.tokens:
-            tw = self.f_sm.measure(word) + padx
+            label = word.replace("\n", "↵") if "\n" in word else word
+            tw = self.f_sm.measure(label) + padx
             if x + tw > w - 10 and x > 10:
                 x, y = 10, y + h + 6
             box = (x, y, x + tw, y + h)
@@ -1196,7 +1497,7 @@ class App:
             round_rect(cv, box[0], box[1], box[2], box[3], h / 2,
                        fill=mix(t["accent"], t["bg"], 0.90) if sel else t["bg"],
                        outline=t["accent"] if sel else t["line"], width=1)
-            cv.create_text((box[0] + box[2]) / 2, (box[1] + box[3]) / 2, text=word,
+            cv.create_text((box[0] + box[2]) / 2, (box[1] + box[3]) / 2, text=label,
                            font=self.f_sm, fill=t["accent"] if sel else t["text"])
             self.chips.append([word, box, sel])
             x += tw + 6
@@ -1271,7 +1572,9 @@ class App:
         i, _x = self._chip_at(e)
         if i < 0 or i >= len(self.tokens):
             return
-        self._copy_text(self.tokens[i], "已复制「%s」" % self.tokens[i])
+        word = self.tokens[i]
+        shown = "换行" if word.strip("\n") == "" and "\n" in word else word
+        self._copy_text(word, "已复制「%s」" % shown)
 
     def _chip_cut(self, e):
         """双击词块＝小刀：按落点把它切成两段，两段都留着选中。"""
@@ -1279,6 +1582,9 @@ class App:
         if i < 0 or i >= len(self.tokens):
             return
         word = self.tokens[i]
+        if "\n" in word:
+            self.flash("换行不用切")
+            return
         if len(word) < 2:
             self.flash("这个词已经是最小单位")
             return
@@ -1500,14 +1806,42 @@ class App:
         rule()
         for text, key, cb in (("置顶显示", "topmost", self._set_topmost),
                               ("开机自启", "autostart", self._set_autostart),
-                              ("暂停记录", "pause", self._set_pause)):
+                              ("暂停记录", "pause", self._set_pause),
+                              ("检查更新", "check_update", self._set_check_update)):
             r = row((7, 0))
             label(r, text)
-            val = autostart_enabled() if key == "autostart" else bool(self.cfg.data.get(key))
+            val = (autostart_enabled() if key == "autostart"
+                   else bool(self.cfg.data.get(key, key == "check_update")))
             Switch(r, val, cb, t).pack(side="right")
 
-        rule()
-        r = row((8, 0))
+        rule((10, 0))
+        r = row((6, 0))
+        label(r, "功能", fg=t["sub"])
+        grid = tk.Frame(inner, bg=t["bg"])
+        grid.pack(fill="x", padx=16, pady=(2, 0))
+        grid.columnconfigure(0, weight=1, uniform="feat")
+        grid.columnconfigure(1, weight=1, uniform="feat")
+        features = (("显示分类", "show_category", self._set_show_category),
+                    ("显示搜索框", "show_search", self._set_show_search),
+                    ("允许拖出", "allow_drag_out", self._set_allow_drag_out),
+                    ("钉死桌面", "pin_desktop", self._set_pin_desktop),
+                    ("识别存历史", "ocr_save_history", self._set_ocr_save_history))
+        for i, (text, key, cb) in enumerate(features):
+            cell = tk.Frame(grid, bg=t["bg"])
+            cell.grid(row=i // 2, column=i % 2, sticky="ew", pady=2,
+                      padx=(0, 14) if i % 2 == 0 else (0, 0))
+            tk.Label(cell, text=text, font=self.f_sm, bg=t["bg"], fg=t["text"],
+                     bd=0).pack(side="left")
+            Switch(cell, bool(self.cfg.data.get(key, True)), cb, t).pack(side="right")
+        cell = tk.Frame(grid, bg=t["bg"])
+        cell.grid(row=2, column=1, sticky="ew", pady=2)
+        fold = tk.Label(cell, text="收起成横条 ›", font=self.f_sm, bg=t["bg"],
+                        fg=t["accent"], bd=0, cursor="hand2")
+        fold.pack(side="left")
+        fold.bind("<Button-1>", lambda e: (self.close_panel(), self.collapse_to_bar()))
+
+        rule((8, 0))
+        r = row((6, 0))
         label(r, "分词", fg=t["sub"])
         box = tk.Frame(r, bg=t["bg"])
         box.pack(side="right")
@@ -1515,8 +1849,8 @@ class App:
             chip(box, text, self.cfg.data.get("segment_mode") == mode,
                  lambda m=mode: self._set_mode(m))
         r = row((6, 0))
-        label(r, "过滤单个字和标点")
-        Switch(r, bool(self.cfg.data.get("filter_single", True)), self._set_filter, t).pack(side="right")
+        label(r, "过滤单个字（标点保留）")
+        Switch(r, bool(self.cfg.data.get("filter_single", False)), self._set_filter, t).pack(side="right")
 
         rule()
         r = row((8, 0))
@@ -1540,6 +1874,15 @@ class App:
                      cursor="hand2")
         q.pack(side="right")
         q.bind("<Button-1>", lambda e: self.quit_app())
+        ver_txt = "v" + APP_VERSION
+        if self._update_info:
+            ver_txt += " · 有新版 %s ›" % self._update_info["tag"]
+        ver_lbl = tk.Label(r, text=ver_txt, font=self.f_tiny, bg=t["bg"],
+                           fg=t["accent"] if self._update_info else t["sub"], bd=0,
+                           cursor="hand2" if self._update_info else "")
+        ver_lbl.pack(side="right", padx=(0, 14))
+        if self._update_info:
+            ver_lbl.bind("<Button-1>", lambda e: self._open_update_page())
 
     def _show_donate(self):
         """自愿打赏：不打赏也全功能可用，所以只弹个码，不拦任何操作。"""
@@ -1549,7 +1892,7 @@ class App:
         win.configure(bg=t["bg"])
         win.transient(self.root)
         win.resizable(False, False)
-        win.attributes("-topmost", True)
+        win.attributes("-topmost", self._effective_topmost())
 
         wrap = tk.Frame(win, bg=t["bg"])
         wrap.pack(padx=22, pady=18)
@@ -1656,15 +1999,124 @@ class App:
         self.cfg.data["opacity"] = round(float(self.alpha_target), 2)
         self.cfg.save()
 
+    def _effective_topmost(self):
+        # 置顶只由「置顶显示」开关决定。钉死桌面（pin_desktop）只负责
+        # Win+D 不消失（拦截 SC_MINIMIZE + 巡检恢复），绝不参与置顶判定；
+        # 否则关掉置顶仍会被钉桌面顶在所有窗口前面（v5.4.3 的 bug）。
+        return store.effective_topmost(self.cfg.data)
+
+    def _apply_topmost(self):
+        on = self._effective_topmost()
+        for win in (getattr(self, "root", None), getattr(self, "bar", None)):
+            if win is None:
+                continue
+            try:
+                win.attributes("-topmost", on)
+            except Exception:
+                pass
+        # Win32 兜底：显式 HWND_TOPMOST / HWND_NOTOPMOST，防止 Tk 内部
+        # 状态与真实 z 序脱节时关不掉置顶。只改层级，不动位置/大小/焦点。
+        try:
+            hwnd = self._hwnd()
+            if hwnd:
+                user32.SetWindowPos(hwnd, HWND_TOPMOST if on else HWND_NOTOPMOST,
+                                    0, 0, 0, 0, SWP_NOSIZE_NOMOVE_NOACTIVATE)
+        except Exception:
+            pass
+
     def _set_topmost(self, on):
         self.cfg.data["topmost"] = bool(on)
         self.cfg.save()
+        self._apply_topmost()
+        if on:
+            self.flash("已置顶")
+        elif self.cfg.data.get("pin_desktop", True):
+            self.flash("已取消置顶（只钉桌面：普通窗口可盖住，Win+D 不消失）")
+        else:
+            self.flash("已取消置顶")
+        self._sync_tray_menu()
+
+    def _set_show_category(self, on):
+        self.cfg.data["show_category"] = bool(on)
+        if not on:
+            self.category = "all"
+            self.cfg.data["category"] = "all"
+        self.cfg.save()
+        self._layout_view()
+        self.refresh()
+
+    def _set_show_search(self, on):
+        self.cfg.data["show_search"] = bool(on)
+        self.cfg.save()
+        if not on:
+            self.search_var.set("")  # 关了就清词，恢复未过滤的原样
+        self._layout_view()
+        if on:
+            self._search_placeholder(force=True)
+        self.refresh()
+
+    def _set_allow_drag_out(self, on):
+        self.cfg.data["allow_drag_out"] = bool(on)
+        self.cfg.save()
+        self.flash("已允许拖出：按住一行拖到微信/文件夹" if on else "已关闭拖出")
+
+    def _set_ocr_save_history(self, on):
+        self.cfg.data["ocr_save_history"] = bool(on)
+        self.cfg.save()
+        self.flash("识别文字会存入历史" if on else "识别文字不再存历史")
+
+    def _set_pin_desktop(self, on):
+        self.cfg.data["pin_desktop"] = bool(on)
+        self.cfg.save()
+        self._apply_topmost()
+        self.flash("已钉死桌面：Win+D 不消失（是否最前看置顶开关）" if on
+                   else "已取消钉死桌面")
+        self._sync_tray_menu()
+
+    # ---------- 更新检测
+    def _check_update_bg(self):
+        """后台线程：延迟几秒再查，不跟启动抢资源；查不到/失败全静默。"""
         try:
-            self.root.attributes("-topmost", bool(on))
+            time.sleep(3)
+            if not self.cfg.data.get("check_update", True):
+                return
+            info = updater.check_latest(APP_VERSION)
+            if info:
+                self.q.put({"kind": "update", "tag": info["tag"], "url": info["url"]})
         except Exception:
             pass
-        self.flash("已置顶" if on else "已取消置顶")
-        self._sync_tray_menu()
+
+    def _show_update(self, info):
+        self._update_info = {"tag": info.get("tag") or "", "url": info.get("url") or ""}
+        if self._update_dismissed or not self.cfg.data.get("check_update", True):
+            return
+        self.update_lbl.configure(
+            text="有新版 %s，点这里去下载 ›" % self._update_info["tag"])
+        self.update_wrap.pack(fill="x", after=self.hair_top)
+
+    def _dismiss_update(self):
+        self._update_dismissed = True
+        self.update_wrap.pack_forget()
+
+    def _open_update_page(self):
+        url = (self._update_info or {}).get("url") or updater.RELEASES_URL
+        try:
+            webbrowser.open(url)
+        except Exception:
+            log_exc()
+            self.flash("打不开浏览器，Release 页地址已复制")
+            self._copy_text(url, "Release 页地址已复制")
+
+    def _set_check_update(self, on):
+        self.cfg.data["check_update"] = bool(on)
+        self.cfg.save()
+        if on:
+            self._update_dismissed = False
+            self.flash("已开启检查更新：启动时后台查新版")
+            threading.Thread(target=self._check_update_bg, daemon=True).start()
+        else:
+            self.update_wrap.pack_forget()
+            self.flash("已关闭检查更新，不再联网")
 
     def _set_pause(self, on):
         self.cfg.data["pause"] = bool(on)
@@ -1777,7 +2229,9 @@ class App:
                 mx = int(self.cfg.data.get("max_items", 300))
                 src = snap.get("src", "pc")
                 added = None
-                if kind == "text":
+                if kind == "update":
+                    self._show_update(snap)
+                elif kind == "text":
                     added = self.hist.add_text(snap.get("text"), mx, src=src)
                 elif kind == "image":
                     img = snap.get("image")
@@ -1798,6 +2252,7 @@ class App:
         if changed:
             self.hist.save()
             self.refresh()
+        self._pin_desktop_watch()
         self._drop_watch()
         self.root.after(320, self._poll)
 
@@ -1812,6 +2267,24 @@ class App:
         except Exception:
             log_exc()
 
+    def _pin_desktop_watch(self):
+        """钉死桌面：Win+D 把窗口最小化后自动恢复；主动收进托盘/横条时不干预。"""
+        if not self.cfg.data.get("pin_desktop", True):
+            return
+        try:
+            if self._collapsed:
+                if self.bar is not None and self.bar.state() == "iconic":
+                    self.bar.deiconify()
+                    self.bar.lift()
+                    self._apply_topmost()
+            elif not self._intentionally_hidden and self.root.state() == "iconic":
+                self.root.deiconify()
+                self.root.lift()
+                self._apply_topmost()
+                self._apply_round()
+        except Exception:
+            pass
+
     def _prune_media(self):
         try:
             self.hist.prune_media(int(self.cfg.data.get("keep_media_days", 7)))
@@ -1823,6 +2296,8 @@ class App:
         """窗口若被重建（可见性/圆角/主题切换）hwnd 会变，钩子随之失效，定期补挂。"""
         if not self.drop_ok:
             return
+        if self._collapsed or self.root.state() == "withdrawn":
+            return  # 横条期间不补挂，避免钩子挂到横条窗上
         try:
             if self._hwnd() != getattr(self, "_drop_hwnd", 0):
                 self._drop_hooked = False
@@ -1845,22 +2320,16 @@ class App:
             return (cls.value, title.value, bool(user32.IsWindowVisible(h)),
                     rc.right - rc.left)
 
-        best = 0
+        # 只认主窗：横条也是 TkTopLevel 且宽 236，展开瞬间主窗还没可见时
+        # 旧逻辑会把拖放钩子挂到横条上，横条一 withdraw 钩子链就串了 -> 闪退。
         h = self.root.winfo_id()
         for _ in range(6):
             if not h:
                 break
             cls, title, vis, width = info(h)
-            if vis and width > 100 and title == APP_TITLE:
+            if title == APP_TITLE and cls == "TkTopLevel":
                 return h
-            if vis and width > 100 and cls == "TkTopLevel" and not best:
-                best = h
             h = user32.GetParent(h)
-        if best:
-            return best
-        found = user32.FindWindowW("TkTopLevel", APP_TITLE)
-        if found and user32.IsWindowVisible(found):
-            return found
         return self.root.winfo_id()
 
     def _dbg(self, msg):
@@ -1895,6 +2364,11 @@ class App:
                 self._dbg("chain " + " <- ".join(chain))
 
             def proc(h, msg, wparam, lparam):
+                if (msg == WM_SYSCOMMAND and (wparam & 0xFFF0) == SC_MINIMIZE
+                        and self.cfg.data.get("pin_desktop", True)
+                        and not self._intentionally_hidden
+                        and not self._collapsed):
+                    return 0  # 钉死桌面：不接受最小化
                 if msg == WM_DROPFILES:
                     self._dbg("WM_DROPFILES hwnd=%s" % h)
                     try:
@@ -1946,6 +2420,8 @@ class App:
 
     # ---------- 窗口
     def _apply_round(self):
+        if self._collapsed or self.root.state() == "withdrawn":
+            return
         try:
             w, h = max(self.root.winfo_width(), 10), max(self.root.winfo_height(), 10)
             rgn = gdi32.CreateRoundRectRgn(0, 0, w + 1, h + 1, CORNER_R, CORNER_R)
@@ -2010,10 +2486,15 @@ class App:
 
     def show_window(self):
         try:
+            self._intentionally_hidden = False
+            was_collapsed = self._collapsed
+            self._collapsed = False
             self.root.deiconify()
+            self.root.update_idletasks()
+            if was_collapsed and self.bar is not None:
+                self.bar.withdraw()
             self.root.lift()
-            if self.cfg.data.get("topmost"):
-                self.root.attributes("-topmost", True)
+            self._apply_topmost()
             self.root.focus_force()
             self.root.attributes("-alpha", 0.25)
             self._fade(5)
@@ -2034,10 +2515,110 @@ class App:
             pass
 
     def hide_window(self):
+        self._intentionally_hidden = True
         self.close_panel()
         self.close_editor()
         self.close_drawer()
+        if self._collapsed:
+            self._collapsed = False
+            if self.bar is not None:
+                self.bar.withdraw()
         self.root.withdraw()
+
+    # ---------- 收起成细横条
+    def _theme_bar(self):
+        if getattr(self, "bar", None) is None:
+            return
+        t = self.t
+        bg = t.get("bar") or t["accent"]  # 横条跟随主题：用主题强调色
+        fg = theme_mod.bar_text_color(bg)
+        try:
+            self.bar.configure(bg=bg)
+            self.bar_lbl.configure(bg=bg, fg=fg)
+        except Exception:
+            pass
+
+    def _ensure_bar(self):
+        if self.bar is not None:
+            return
+        bar = tk.Toplevel(self.root)
+        bar.title(APP_TITLE + "横条")
+        bar.overrideredirect(True)
+        bar.geometry("236x30")
+        self.bar = bar
+        self.bar_lbl = tk.Label(bar, text="剪贴板助手 · 点我展开",
+                                font=self.f_sm, bd=0, cursor="hand2", anchor="center")
+        self.bar_lbl.pack(fill="both", expand=True)
+        for w in (bar, self.bar_lbl):
+            w.bind("<ButtonPress-1>", self._bar_press)
+            w.bind("<B1-Motion>", self._bar_motion)
+            w.bind("<ButtonRelease-1>", self._bar_release)
+        bar.bind("<Escape>", lambda e: self.hide_window())
+        bar.protocol("WM_DELETE_WINDOW", self.hide_window)
+        self._theme_bar()
+        self.count_status()
+
+    def collapse_to_bar(self):
+        if self._collapsed:
+            return
+        self.close_panel()
+        self.close_editor()
+        self.close_drawer()
+        self._save_geo()
+        self._ensure_bar()
+        saved = self.cfg.data.get("bar_geo") or ""
+        if re.match(r"^\+-?\d+\+-?\d+$", saved):
+            self.bar.geometry("236x30" + saved)
+        else:
+            self.bar.geometry("236x30+%d+%d" % (self.root.winfo_x(),
+                                                 self.root.winfo_y()))
+        self._collapsed = True
+        self._intentionally_hidden = False
+        self.root.withdraw()
+        self.bar.deiconify()
+        self.bar.lift()
+        self._apply_topmost()
+        try:
+            self.bar.attributes("-alpha", self.alpha_target)
+        except Exception:
+            pass
+        self.count_status()
+
+    def expand_from_bar(self):
+        self.show_window()
+
+    def _toggle_bar_tray(self):
+        if self._collapsed:
+            self.expand_from_bar()
+        else:
+            self.collapse_to_bar()
+
+    def _bar_press(self, e):
+        self._bar_drag = {"x": e.x_root, "y": e.y_root,
+                          "bx": self.bar.winfo_x(), "by": self.bar.winfo_y(),
+                          "moved": False}
+
+    def _bar_motion(self, e):
+        drag = self._bar_drag
+        if not drag:
+            return
+        if dragout.exceeds_threshold(drag["x"], drag["y"], e.x_root, e.y_root,
+                                     threshold=4):
+            drag["moved"] = True
+        if drag["moved"]:
+            self.bar.geometry("+%d+%d" % (drag["bx"] + e.x_root - drag["x"],
+                                           drag["by"] + e.y_root - drag["y"]))
+
+    def _bar_release(self, _e):
+        drag, self._bar_drag = self._bar_drag, None
+        if not drag:
+            return
+        if drag["moved"]:
+            self.cfg.data["bar_geo"] = "+%d+%d" % (self.bar.winfo_x(),
+                                                    self.bar.winfo_y())
+            self.cfg.save()
+        else:
+            self.expand_from_bar()
 
     def quit_app(self):
         try:
@@ -2084,6 +2665,9 @@ class App:
             return
         menu = Menu(
             MenuItem("打开", lambda: self._post(self.show_window), default=True),
+            MenuItem("收起 / 展开横条", lambda: self._post(self._toggle_bar_tray)),
+            MenuItem("钉死桌面", lambda: self._post(self._toggle_pin_desktop_tray),
+                     checked=lambda i: bool(self.cfg.data.get("pin_desktop", True))),
             MenuItem("置顶", lambda: self._post(self._toggle_topmost_tray),
                      checked=lambda i: bool(self.cfg.data.get("topmost"))),
             MenuItem("暂停记录", lambda: self._post(self._toggle_pause_tray),
@@ -2108,6 +2692,9 @@ class App:
         except Exception:
             pass
 
+    def _toggle_pin_desktop_tray(self):
+        self._set_pin_desktop(not bool(self.cfg.data.get("pin_desktop", True)))
+
     def _toggle_topmost_tray(self):
         self._set_topmost(not bool(self.cfg.data.get("topmost")))
 
@@ -2124,6 +2711,7 @@ class App:
     def run(self):
         try:
             if "--show" not in sys.argv and self.cfg.data.get("start_hidden", False):
+                self._intentionally_hidden = True
                 self.root.withdraw()
             mode = os.environ.get("CLIPBOARDMASTER_UITEST", "")
             if mode:
@@ -2152,6 +2740,8 @@ class App:
                     self.toggle_panel()
             elif mode == "snippets":
                 self.set_view("snippets")
+            elif mode == "bar":
+                self.collapse_to_bar()
             elif mode == "hide":
                 # 自测用：模拟用户点 × 收进托盘
                 self.hide_window()
