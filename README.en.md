@@ -87,13 +87,84 @@ Each new behavior (drag-out, pin-to-desktop, collapse bar, preserve line breaks,
 
 ---
 
-## Usage in three lines
+## How to use (what click / double-click / right-click do)
 
-1. Copy something → it enters the list by itself.
-2. **Click a row** = that content goes back on the clipboard; `Ctrl+V` at the target.
-3. **Double-click** depends on type: text = pick words; image = view full size; file = open its folder. **Right-click** = favorite / pin / delete etc. **× (top right)** = minimize to tray, not quit.
+One rule first: **copy any text, image, or file and it enters the history list by itself, newest first; copying the same thing again just moves that entry to the top.** The "History / Snippets" tabs at the top switch views.
 
-Full details (every right-click menu item, snippet library, phone push, drag in/out, where each setting lives, FAQ) are in the [user guide (Chinese)](使用说明-v5.4.0.md).
+### History list
+
+| Action | What it does |
+|---|---|
+| **Click a row** | Puts that content back on the clipboard; `Ctrl+V` at the target — text pastes as text, images as the original image, files land in the target folder |
+| **Double-click a text row** | Opens the **word picker**: the text explodes into word chips; click, drag to select a run, or skip-select non-adjacent words — copied back in original order. **Double-click a chip** to split it smaller. Punctuation is its own chips, so select-all copies back the exact original |
+| **Double-click an image row** | View full size |
+| **Double-click a file row** | Open the file's folder |
+| **Right-click a row** | Context menu (below) |
+| **Drag files / images into the window** | They enter history directly, no copying first |
+| **Drag a row out of the window** | Images/files drop straight into WeChat to send; files land in a folder/desktop; text drops into input boxes/documents (toggle "Allow drag-out" in Settings to prevent accidents) |
+| **× (top right)** | Minimize to tray, not quit; left-click the tray icon to summon it back |
+
+### Right-click menu (history rows; items depend on type)
+
+| Item | What it does |
+|---|---|
+| Pick words (text rows) | Same as double-clicking a text row; bottom bar copies selected chips / select all / clear selection |
+| Recognize text & pick words (image rows) | Built-in Windows OCR, fully offline, explodes image text into pickable chips; recognized text can be saved to history (Settings toggle) |
+| Open containing folder (file rows) | Same as double-clicking a file row |
+| Favorite / unfavorite | Favorites collect under the Favorites tab; clearing history can keep them |
+| Pin / unpin | Anti-delete lock: clearing history and auto-cleanup can't remove it until you unpin; combines with favorites |
+| Delete | Remove just this entry |
+| Clear (keep favorites & pinned) / Clear all (pinned kept) | Bulk-clear history; pinned entries always survive |
+
+### Category tabs & search
+
+- Tabs above history: **All / Text / Images / Files / Favorites** — click one to see only that kind, "All" to reset.
+- The **search box** filters as you type (text and file names); clear it to see everything. Search stacks with tabs, e.g. search "quote" inside the Text tab.
+
+### Snippet library ("Snippets" tab)
+
+Preset groups: **Address / Quotes / Models / Loans**; groups can be added, renamed, deleted; entries can be added, edited, deleted.
+
+| Action | What it does |
+|---|---|
+| Click a snippet | Copies the whole block; `Ctrl+V` in WeChat etc. |
+| Right-click → Copy this snippet | Same as above |
+| Right-click → Pick words | Explode into chips and copy just a few words |
+| Right-click → Edit / Delete | Change title / group / content, or remove it |
+| ＋ New | Create a snippet (title, group, content) |
+
+Snippet rows **deliberately have no double-click**, so a stray double-click never throws you into the editor; edit / pick / delete all go through right-click.
+
+### Phone push (LAN)
+
+1. Turn on "Phone push" in Settings (⋯); the window shows a QR code and LAN address.
+2. Connect your phone to the **same Wi-Fi** and scan the code in the browser.
+3. Paste text or pick an image on the phone, hit send — it lands in PC history immediately; click to copy.
+4. Turn it off in Settings or the tray menu when done. Same-LAN only, no server; plain HTTP, so **never enable it on public Wi-Fi** and don't share the QR code.
+
+### Window, tray & settings switches (⋯ top right)
+
+| Setting | What it does |
+|---|---|
+| Theme / opacity | Paper White / Ink Black / Mist Blue / Warm Sand; slider adjusts window opacity |
+| Always on top | On: window stays above all others. Off: normal windows can cover it (this switch alone decides) |
+| Pin to desktop | On: stays on the desktop through Win+D; only prevents disappearing — being on top is the switch above |
+| Collapse to bar | Folds into a slim strip at the desktop edge (color follows theme); click the bar to expand; also in the tray menu |
+| Allow drag-out | Off: pressing a row only selects it, preventing accidental drags |
+| Pause recording | On: nothing you copy enters history (turn on before copying passwords); also in the tray menu |
+| Start on boot | On by default; toggle in Settings or tray menu |
+| Check for updates | One background GitHub check on startup with a banner if newer; off = never touches the network |
+| Segmentation: smart / single-char | Smart = jieba Chinese segmentation; single-char = one chip per character |
+| Filter single characters (keep punctuation) | Filters lone Han characters/letters only; punctuation always stays |
+| Preserve line breaks when picking | On: picked words join back with original line breaks; off: one paragraph |
+| Save recognized text to history | On: OCR results are stored as a history entry for reuse |
+| Phone push | Shows the QR code when on; see above |
+| Clear history | First click arms it ("click again to confirm") to prevent accidents |
+| Support | Author's payment QR code, voluntary, unrelated to features |
+
+Tray icon: **left-click** summons the window; **right-click** menu has collapse/expand bar, pin to desktop, always on top, pause recording, phone push, start on boot, quit.
+
+Full details and FAQ are in the [user guide (Chinese)](使用说明-v5.4.0.md).
 
 ---
 
