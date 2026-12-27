@@ -192,27 +192,29 @@ def dib_to_image(data):
 # ----------------------------------------------------------------- 写
 
 def _set(fmt, payload):
+    # 先把句柄准备好再打开/清空：分配失败时原剪贴板内容还在
+    h = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len(payload))
+    if not h:
+        return False
+    p = kernel32.GlobalLock(h)
+    if not p:
+        kernel32.GlobalFree(h)
+        return False
+    ctypes.memmove(p, payload, len(payload))
+    kernel32.GlobalUnlock(h)
     for _ in range(8):
         if not user32.OpenClipboard(None):
             time.sleep(0.06)
             continue
         try:
             user32.EmptyClipboard()
-            h = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len(payload))
-            if not h:
-                return False
-            p = kernel32.GlobalLock(h)
-            if not p:
-                kernel32.GlobalFree(h)
-                return False
-            ctypes.memmove(p, payload, len(payload))
-            kernel32.GlobalUnlock(h)
             if not user32.SetClipboardData(fmt, h):
                 kernel32.GlobalFree(h)
                 return False
-            return True
+            return True   # 句柄归系统所有，不能再 Free
         finally:
             user32.CloseClipboard()
+    kernel32.GlobalFree(h)
     return False
 
 

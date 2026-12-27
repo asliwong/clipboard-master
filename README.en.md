@@ -8,7 +8,17 @@ A small always-on-top window on Windows: every piece of text, image, and file yo
 
 **Fully open source, fully free (MIT).** Built by one person plus an AI; all the code is here. No account, no server in between — your data stays on your own PC. (One exception: on startup it checks GitHub once for a newer version; turn off "Check for updates" in Settings and it never touches the network.)
 
-> Current version: **v5.4.5**. See the [user guide (Chinese)](使用说明-v5.4.0.md) for detailed usage.
+> Current version: **v5.4.6**. See the [user guide (Chinese)](使用说明-v5.4.0.md) for detailed usage.
+
+**What's new in v5.4.6 (bug fixes)**
+
+- **No more silent "won't start":** if an older version is still running, opening a newer one used to exit silently and look like a crash. Now it tells you which version is running and to quit it first. The title bar shows the version too.
+- **Startup failures speak up:** a real crash now pops up where the error log is, instead of vanishing.
+- **Watcher resilience:** one bad clipboard payload no longer stalls recording.
+- **Corrupt config/history recovery:** a broken config is backed up before defaults are used; a few bad history records no longer wipe the whole list.
+- **LAN push hardening:** negative/oversized requests are rejected.
+- **Autostart self-heal:** if the exe moved, the autostart path is fixed to the current one.
+- **Pause really pauses, word-picking fidelity, image dedupe:** nothing copied while paused is recorded later; paths/code join back without stray spaces; the same image is stored once.
 
 **What's new in v5.4.5**
 

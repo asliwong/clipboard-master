@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-剪贴板助手 v5.4.5「纸白」
+剪贴板助手 v5.4.6「纸白」
 桌面常驻剪贴板：历史 / 话术库 / 图片与文件中转 / 手机局域网推送。
 
 产品决策
@@ -36,7 +36,7 @@ import theme as theme_mod
 import updater
 
 APP_TITLE = "剪贴板助手"
-APP_VERSION = "5.4.5"
+APP_VERSION = "5.4.6"
 APP_ID = "ClipboardMaster"
 MUTEX_NAME = "Local\\ClipboardMaster_SingleInstance"
 EVENT_NAME = "Local\\ClipboardMaster_Show"
@@ -177,7 +177,7 @@ def segment_simple(text):
     pattern = (r"https?://[^\s，。！？、；：「」『』《》【】（）]+"
                r"|[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"
                r"|1[3-9]\d(?:[ \-]?\d){9}"
-               r"|[A-Za-z]+(?:['’\-][A-Za-z]+)*"
+               r"|[A-Za-z][A-Za-z0-9_]*(?:['’\-][A-Za-z0-9_]+)*"
                r"|\d{4}-\d{1,2}-\d{1,2}"
                r"|\d+(?:[.,:/]\d+)*(?:%|‰)?"
                r"|[\u3400-\u9fff]"
@@ -211,6 +211,8 @@ def segment(text, mode="smart", filter_single=False, limit=MAX_CHIPS):
     """filter_single 只过滤单个汉字/字母，标点永远保留（用户需要标点）。
     换行保留成独立词块（"\n" / "\n\n"），复制时段落不丢；上限 1000 块。"""
     text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if len(text) > 20000:
+        text = text[:20000]   # 先按字数预截，超长文本不许卡死分词
     out = []
     for chunk in re.split(r"(\n+)", text):
         if not chunk:
@@ -250,7 +252,7 @@ def join_tokens(words):
             buf += w
             continue
         # 标点贴前词、开括号贴后词、中英/中数之间不加空格，其余英文词间加空格
-        if _is_punct(w) or buf[-1] in _OPEN_PUNCT:
+        if _is_punct(w) or buf[-1] in _OPEN_PUNCT or buf[-1] in _PUNCT:
             buf += w
         elif CJK_RE.match(buf[-1]) or CJK_RE.match(w[0]):
             buf += w
@@ -478,6 +480,22 @@ class App:
         geo = self.cfg.data.get("geo") or ""
         if not re.match(r"^\d+x\d+\+-?\d+\+-?\d+$", geo):
             geo = "388x548+120+80"
+        else:
+            # 窗口存的位置若落在已拔掉的显示器上，看起来就是「没启动」，
+            # 拉回虚拟屏幕范围内（多屏正常位置不受影响）
+            try:
+                m = re.match(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$", geo)
+                w, h, x, y = (int(m.group(i)) for i in range(1, 5))
+                vx = user32.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN
+                vy = user32.GetSystemMetrics(77)
+                vw = user32.GetSystemMetrics(78)
+                vh = user32.GetSystemMetrics(79)
+                if vw > 0 and vh > 0:
+                    x = min(max(x, vx), vx + vw - 120)
+                    y = min(max(y, vy), vy + vh - 60)
+                    geo = "%dx%d+%d+%d" % (w, h, x, y)
+            except Exception:
+                pass
         self.root.geometry(geo)
         self.root.minsize(330, 420)
 
@@ -502,7 +520,7 @@ class App:
         self.header = tk.Frame(self.root, height=44)
         self.header.pack(fill="x")
         self.header.pack_propagate(False)
-        self.title_lbl = tk.Label(self.header, text=APP_TITLE, font=self.f_title, bd=0,
+        self.title_lbl = tk.Label(self.header, text=APP_TITLE + " v" + APP_VERSION, font=self.f_title, bd=0,
                                   padx=16, anchor="w")
         self.title_lbl.pack(side="left")
 
@@ -1228,8 +1246,9 @@ class App:
         if not text:
             return
         ok = clip.write_text(text)
-        with self._lock:
-            self._self_sig = self._sig_text(text)
+        if ok:
+            with self._lock:
+                self._self_sig = (self._sig_text(text), time.time())
         self.flash(note if ok else "复制失败：剪贴板被占用")
 
     def _copy_item(self, item, note="已复制"):
@@ -1243,16 +1262,18 @@ class App:
                 self.flash("文件已不在了")
                 return
             ok = clip.write_files(paths)
-            with self._lock:
-                self._self_sig = ("f", tuple(paths))
+            if ok:
+                with self._lock:
+                    self._self_sig = (("f", tuple(paths)), time.time())
             self.flash(note if ok else "复制失败")
             return
         try:
             from PIL import Image
             img = Image.open(item["path"])
             ok = clip.write_image(img)
-            with self._lock:
-                self._self_sig = ("i", clip.image_hash(img))
+            if ok:
+                with self._lock:
+                    self._self_sig = (("i", clip.image_hash(img)), time.time())
             self.flash(note if ok else "复制失败")
         except Exception:
             log_exc()
@@ -1284,7 +1305,7 @@ class App:
     def _toggle_fav(self, item):
         item["fav"] = not item.get("fav")
         self.hist.save()
-        self.render()
+        self.refresh()   # 收藏分类下取消收藏要立刻消失
 
     def _toggle_pin(self, item):
         pinned = not item.get("pinned")
@@ -1474,9 +1495,12 @@ class App:
     def render_chips(self):
         cv, t = self.chip_canvas, self.t
         selected = self.sel
+        try:
+            _yview = cv.yview()[0]
+        except Exception:
+            _yview = 0
         cv.delete("all")
         self.chips = []
-        cv.yview_moveto(0)
         w = max(cv.winfo_width(), 120)
         if not self.tokens:
             cv.configure(scrollregion=(0, 0, w, 60))
@@ -1504,6 +1528,10 @@ class App:
             idx += 1
         cv.configure(scrollregion=(0, 0, w, y + h + 10))
         self._fit_chips(min(y + h + 10, h * 2 + 6 + 10))
+        try:
+            cv.yview_moveto(_yview)   # 点词不许把滚动位置弹回顶部
+        except Exception:
+            pass
         self._update_sel()
 
     def _fit_chips(self, height):
@@ -1591,7 +1619,7 @@ class App:
         box = self.chips[i][1]
         padx = 20
         text_x = (box[0] + box[2]) / 2 - self.f_sm.measure(word) / 2
-        rel = max(1, min(len(word) - 1, x - text_x))
+        rel = max(0, x - text_x)   # 纯像素，别和字符数混用
         k = 1
         best = 1e9
         for j in range(1, len(word)):
@@ -1614,7 +1642,10 @@ class App:
             self.drawer_hint.configure(text="已选 %d" % n)
         else:
             self.btn_copy_sel.configure(text="复制选中")
-            self.drawer_hint.configure(text="点选可叠加 · 拖一片连选 · 双击切开")
+            hint = "点选可叠加 · 拖一片连选 · 双击切开"
+            if len(self.tokens) >= MAX_CHIPS:
+                hint = "只显示前 %d 块 · 整条复制最稳" % MAX_CHIPS
+            self.drawer_hint.configure(text=hint)
 
     def copy_selection(self):
         words = [self.tokens[i] for i in sorted(self.sel) if 0 <= i < len(self.tokens)]
@@ -2090,9 +2121,12 @@ class App:
         self._update_info = {"tag": info.get("tag") or "", "url": info.get("url") or ""}
         if self._update_dismissed or not self.cfg.data.get("check_update", True):
             return
-        self.update_lbl.configure(
-            text="有新版 %s，点这里去下载 ›" % self._update_info["tag"])
-        self.update_wrap.pack(fill="x", after=self.hair_top)
+        try:
+            self.update_lbl.configure(
+                text="有新版 %s，点这里去下载 ›" % self._update_info["tag"])
+            self.update_wrap.pack(fill="x", after=self.hair_top)
+        except Exception:
+            log_exc()
 
     def _dismiss_update(self):
         self._update_dismissed = True
@@ -2115,6 +2149,7 @@ class App:
             self.flash("已开启检查更新：启动时后台查新版")
             threading.Thread(target=self._check_update_bg, daemon=True).start()
         else:
+            self._update_info = None
             self.update_wrap.pack_forget()
             self.flash("已关闭检查更新，不再联网")
 
@@ -2168,7 +2203,7 @@ class App:
     def _start_lan(self, silent=False):
         if self.bridge is None:
             self.bridge = lan.Bridge(port=int(self.cfg.data.get("lan_port", 8765)),
-                                     on_payload=lambda p: self.q.put(dict(p)),
+                                     on_payload=lambda p: self.q.qsize() < 50 and self.q.put(dict(p)),
                                      token=self.cfg.data.get("lan_token") or None)
         ok = self.bridge.start()
         self._dbg("lan start ok=%s port=%s err=%s" % (
@@ -2193,10 +2228,19 @@ class App:
     # ---------- 监听剪贴板
     def _start_watcher(self):
         def loop():
-            last_seq = -1
+            try:
+                last_seq = clip.seq()   # 启动前剪贴板里已有的不记
+            except Exception:
+                last_seq = -1
             while not self._stop.is_set():
                 try:
                     if self.cfg.data.get("pause"):
+                        # 暂停期间只跟序号不读内容：恢复后不许把暂停时
+                        # 复制的东西补记进历史（暂停就是为了不记）
+                        try:
+                            last_seq = clip.seq()
+                        except Exception:
+                            pass
                         time.sleep(0.4)
                         continue
                     seq_now = clip.seq()
@@ -2210,7 +2254,10 @@ class App:
                         if sig:
                             with self._lock:
                                 mine = self._self_sig
-                                if mine is not None and sig == mine:
+                                if mine is not None and time.time() - mine[1] > 3:
+                                    self._self_sig = None
+                                    mine = None
+                                if mine is not None and sig == mine[0]:
                                     self._self_sig = None
                                     continue
                             self.q.put(snap)
@@ -2221,7 +2268,10 @@ class App:
 
     def _poll(self):
         changed = False
-        self._check_show_event()
+        try:
+            self._check_show_event()
+        except Exception:
+            log_exc()
         try:
             while True:
                 snap = self.q.get_nowait()
@@ -2229,14 +2279,18 @@ class App:
                 mx = int(self.cfg.data.get("max_items", 300))
                 src = snap.get("src", "pc")
                 added = None
-                if kind == "update":
+                if kind == "call":
+                    snap["fn"]()
+                elif self.cfg.data.get("pause") and src in ("phone", "drop"):
+                    pass   # 暂停记录对手机推送/拖入同样生效
+                elif kind == "update":
                     self._show_update(snap)
                 elif kind == "text":
                     added = self.hist.add_text(snap.get("text"), mx, src=src)
                 elif kind == "image":
                     img = snap.get("image")
                     if img is not None:
-                        added = self.hist.add_image(img, mx, src=src)
+                        added = self.hist.add_image(img, mx, src=src, img_hash=snap.get("hash"))
                 elif kind == "files":
                     added = self.hist.add_files(snap.get("paths"), mx, src=src)
                 if added is not None:
@@ -2249,12 +2303,22 @@ class App:
                     self.set_view("history")
         except queue.Empty:
             pass
-        if changed:
-            self.hist.save()
-            self.refresh()
-        self._pin_desktop_watch()
-        self._drop_watch()
-        self.root.after(320, self._poll)
+        except Exception:
+            # 一条坏消息不许让轮询停摆（停了程序活着但不再记剪贴板）
+            log_exc()
+        try:
+            if changed:
+                self.hist.save()
+                self.refresh()
+            self._pin_desktop_watch()
+            self._drop_watch()
+        except Exception:
+            log_exc()
+        finally:
+            try:
+                self.root.after(320, self._poll)
+            except Exception:
+                pass
 
     def _check_show_event(self):
         """第二个实例双击时置位「请出来」事件，这里把它变成一次 show_window。"""
@@ -2448,6 +2512,8 @@ class App:
 
     def _save_geo(self):
         try:
+            if self.root.state() == "iconic":
+                return   # 最小化坐标是 -32000 一带，不许覆盖好位置
             geo = self.root.geometry()
             if re.match(r"^\d+x\d+\+-?\d+\+-?\d+$", geo):
                 self.cfg.data["geo"] = geo
@@ -2515,6 +2581,14 @@ class App:
             pass
 
     def hide_window(self):
+        if getattr(self, "icon", None) is None:
+            # 没托盘图标还隐藏 = 找不回来，改最小化并说明
+            self.flash("托盘图标没起来，先最小化；双击程序可唤回")
+            try:
+                self.root.iconify()
+            except Exception:
+                pass
+            return
         self._intentionally_hidden = True
         self.close_panel()
         self.close_editor()
@@ -2568,6 +2642,18 @@ class App:
         self._ensure_bar()
         saved = self.cfg.data.get("bar_geo") or ""
         if re.match(r"^\+-?\d+\+-?\d+$", saved):
+            m = re.match(r"^\+(-?\d+)\+(-?\d+)$", saved)
+            if m:
+                bx, by = int(m.group(1)), int(m.group(2))
+                try:
+                    vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
+                    vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
+                    if vw > 0 and vh > 0:
+                        bx = min(max(bx, vx), vx + vw - 120)
+                        by = min(max(by, vy), vy + vh - 40)
+                except Exception:
+                    pass
+                saved = "+%d+%d" % (bx, by)
             self.bar.geometry("236x30" + saved)
         else:
             self.bar.geometry("236x30+%d+%d" % (self.root.winfo_x(),
@@ -2622,6 +2708,7 @@ class App:
 
     def quit_app(self):
         try:
+            _clear_running()
             self._save_geo()
             self._stop.set()
             self._stop_lan()
@@ -2637,8 +2724,9 @@ class App:
 
     # ---------- 托盘
     def _post(self, fn):
+        # Tk 非线程安全：子线程一律走队列，由 _poll 在主线程执行
         try:
-            self.root.after(0, fn)
+            self.q.put({"kind": "call", "fn": fn})
         except Exception:
             pass
 
@@ -2680,7 +2768,7 @@ class App:
             MenuItem("退出", lambda: self._post(self.quit_app)),
         )
         try:
-            self.icon = pystray.Icon(APP_ID, self._tray_image(), APP_TITLE, menu)
+            self.icon = pystray.Icon(APP_ID, self._tray_image(), APP_TITLE + " v" + APP_VERSION, menu)
             threading.Thread(target=self.icon.run, daemon=True).start()
         except Exception:
             log_exc()
@@ -2798,6 +2886,51 @@ _mutex = None
 _show_evt = None
 
 
+def _running_file():
+    return os.path.join(store.DATA_DIR, "running.json")
+
+
+def _write_running():
+    """登记正在运行的版本/进程。第二个实例靠它分清：同版唤醒即可，
+    不同版必须明说旧版没退、新版没启动，不能静默退出装没事。"""
+    try:
+        import json
+        os.makedirs(store.DATA_DIR, exist_ok=True)
+        with open(_running_file(), "w", encoding="utf-8") as f:
+            json.dump({"version": APP_VERSION, "pid": os.getpid(),
+                       "exe": sys.executable, "ts": time.time()}, f)
+    except Exception:
+        pass
+
+
+def _read_running():
+    try:
+        import json
+        with open(_running_file(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _clear_running():
+    try:
+        if _read_running().get("pid") == os.getpid():
+            os.remove(_running_file())
+    except Exception:
+        pass
+
+
+def _msg_box(text, title=APP_TITLE):
+    try:
+        user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR,
+                                       wintypes.LPCWSTR, wintypes.UINT]
+        user32.MessageBoxW.restype = ctypes.c_int
+        user32.MessageBoxW(None, text, title, 0x40)
+    except Exception:
+        pass
+
+
 def _trace(msg):
     if not os.environ.get("CLIPBOARDMASTER_DEBUG"):
         return
@@ -2887,13 +3020,35 @@ def main():
         os.getpid(), _mutex, err, exists, hwnd,
         bool(hwnd) and bool(user32.IsWindowVisible(hwnd))))
     if exists or hwnd:
-        # 已经有实例在跑：请它自己出来，然后自己退出，不留重复进程
+        # 已经有实例在跑：请它自己出来，然后自己退出，不留重复进程。
+        # 但版本不同必须明说——v5.4.5 就栽在这：旧版没关，新版静默退出，
+        # 看起来像新版启动即崩溃。
         ok = _signal_show()
         _trace("signal show ok=%s" % ok)
+        running = _read_running()
+        running_ver = str(running.get("version") or "")
+        running_exe = str(running.get("exe") or "")
+        same_exe = running_exe and os.path.normcase(os.path.abspath(running_exe)) == \
+            os.path.normcase(os.path.abspath(sys.executable))
+        if not ok or running_ver != APP_VERSION or (running_ver and not same_exe):
+            _msg_box("剪贴板助手 v%s 正在运行，这次打开的 v%s 没有启动。\n\n"
+                     "请先在托盘图标上右键退出旧版，再打开新版。"
+                     % (running_ver or "（旧版，版本未知）", APP_VERSION))
         return
     global _show_evt
     _show_evt = kernel32.CreateEventW(None, False, False, EVENT_NAME)
     os.makedirs(store.DATA_DIR, exist_ok=True)
+    _write_running()
+    # 开机自启自愈：exe 换了位置时注册表还指旧路径，改回当前这个
+    try:
+        if autostart_enabled():
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+                val, _ = winreg.QueryValueEx(key, APP_ID)
+            if val != launch_command():
+                set_autostart(True)
+    except Exception:
+        pass
     app = App()
     app.run()
 
@@ -2903,3 +3058,8 @@ if __name__ == "__main__":
         main()
     except Exception:
         log_exc()
+        _clear_running()
+        _msg_box("剪贴板助手启动失败，错误已记到：\n%s\n\n"
+                 "把这个文件发给维护的人就能定位。"
+                 % os.path.join(store.DATA_DIR, "error.log"))
+        sys.exit(1)

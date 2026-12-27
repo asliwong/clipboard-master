@@ -1,0 +1,15 @@
+# UTF-8
+VSVersionInfo(
+  ffi=FixedFileInfo(filevers=(5, 4, 6, 0), prodvers=(5, 4, 6, 0)),
+  kids=[
+    StringFileInfo([StringTable('080404b0', [
+      StringStruct('CompanyName', 'asliwong'),
+      StringStruct('FileDescription', '剪贴板助手 ClipboardMaster'),
+      StringStruct('FileVersion', '5.4.6'),
+      StringStruct('InternalName', 'ClipboardMaster'),
+      StringStruct('OriginalFilename', 'ClipboardMaster.exe'),
+      StringStruct('ProductName', '剪贴板助手'),
+      StringStruct('ProductVersion', '5.4.6')])]),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])
+  ]
+)

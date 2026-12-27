@@ -186,6 +186,7 @@ class Bridge:
 
         class H(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 10   # 慢连接不许长期占线程
 
             def log_message(self, *a):
                 pass
@@ -208,13 +209,17 @@ class Bridge:
                 self.wfile.write(body)
 
             def _token_ok(self):
+                # compare_digest 比 str 时非 ASCII 会抛错，一律比 bytes
+                want = str(bridge.token).encode("utf-8", "replace")
                 path = self.path.split("?", 1)[0]
-                if path.startswith("/t/") and hmac.compare_digest(path[3:].strip("/"), bridge.token):
+                if path.startswith("/t/") and hmac.compare_digest(
+                        path[3:].strip("/").encode("utf-8", "replace"), want):
                     return True
                 q = self.path.split("?", 1)[1] if "?" in self.path else ""
                 for part in q.split("&"):
                     if part.startswith("k="):
-                        return hmac.compare_digest(part[2:], bridge.token)
+                        return hmac.compare_digest(
+                            part[2:].encode("utf-8", "replace"), want)
                 return False
 
             def do_GET(self):
@@ -236,25 +241,32 @@ class Bridge:
                     return self._bad(404, "not found")
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
-                    if length > 24 * 1024 * 1024:
+                    if length < 0 or length > 24 * 1024 * 1024:
                         return self._bad(413, "too large")
                     raw = self.rfile.read(length)
                     data = json.loads(raw.decode("utf-8"))
                 except Exception:
                     return self._bad(400, "bad json")
+                if not isinstance(data, dict):
+                    return self._bad(400, "bad json")
                 kind = data.get("type")
                 if kind == "text":
-                    text = (data.get("text") or "").strip()[:200000]
+                    if not isinstance(data.get("text"), str):
+                        return self._bad(400, "bad text")
+                    text = data["text"].strip()[:200000]
                     if not text:
                         return self._bad(400, "empty")
                     bridge.on_payload({"kind": "text", "text": text, "src": "phone"})
                     return self._ok({"ok": True})
                 if kind == "image":
                     try:
-                        img = base64.b64decode(data.get("data") or "")
+                        if not isinstance(data.get("data"), str):
+                            return self._bad(400, "bad image")
+                        img = base64.b64decode(data["data"])
                         from PIL import Image
-                        Image.MAX_IMAGE_PIXELS = 50_000_000
                         pil = Image.open(io.BytesIO(img))
+                        if pil.size[0] * pil.size[1] > 50_000_000:
+                            return self._bad(413, "image too large")
                         pil.load()
                     except Exception:
                         return self._bad(400, "bad image")

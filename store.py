@@ -85,6 +85,13 @@ def _backup_corrupt(path):
         pass
 
 
+def _safe_int(v, default=0):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
 def _dump(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
@@ -106,10 +113,28 @@ class Config:
             if isinstance(raw, dict):
                 for k, v in DEFAULTS.items():
                     self.data[k] = raw.get(k, v)
+                self._sanitize()
         except FileNotFoundError:
             pass
         except Exception:
-            pass
+            # 配置损坏先备份再用默认值，不能静默丢掉用户设置还无迹可查
+            _backup_corrupt(self.path)
+
+    def _sanitize(self):
+        """类型不对的配置值回退默认，避免启动时 float()/int() 抛错起不来。"""
+        d = self.data
+        d["max_items"] = min(5000, max(10, _safe_int(d.get("max_items"), 300)))
+        d["lan_port"] = min(65535, max(1024, _safe_int(d.get("lan_port"), 8765)))
+        try:
+            d["opacity"] = min(1.0, max(0.3, float(d.get("opacity", 1.0))))
+        except (TypeError, ValueError):
+            d["opacity"] = 1.0
+        d["keep_media_days"] = min(365, max(1, _safe_int(d.get("keep_media_days"), 7)))
+        for k, v in DEFAULTS.items():
+            if isinstance(v, bool) and not isinstance(d.get(k), bool):
+                d[k] = v
+            elif isinstance(v, str) and not isinstance(d.get(k), str):
+                d[k] = v
 
     def save(self):
         _dump(self.path, self.data)
@@ -130,23 +155,48 @@ class History:
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
-            items = raw.get("items", []) if isinstance(raw, dict) else []
-            out = []
+            if not isinstance(raw, dict):
+                _backup_corrupt(self.path)
+                return
+            items = raw.get("items", [])
+            if not isinstance(items, list):
+                items = []
+            out, seen_ids = [], set()
             for it in items:
                 if not isinstance(it, dict):
                     continue
-                if not it.get("kind"):
-                    it["kind"] = "text"
-                if it["kind"] == "text" and not it.get("text"):
+                kind = it.get("kind") or "text"
+                if kind not in ("text", "image", "files"):
                     continue
-                if it["kind"] == "image" and not (it.get("path") and os.path.exists(it["path"])):
+                it["kind"] = kind
+                if not isinstance(it.get("text"), str):
+                    it["text"] = "" if it.get("text") is None else str(it["text"])
+                try:
+                    it["ts"] = float(it.get("ts") or 0)
+                except (TypeError, ValueError):
+                    it["ts"] = 0.0
+                it["fav"] = bool(it.get("fav"))
+                it["pinned"] = bool(it.get("pinned"))
+                if kind == "text" and not it["text"]:
                     continue
-                if it["kind"] == "files" and not it.get("paths"):
+                if kind == "image" and not (isinstance(it.get("path"), str)
+                                            and os.path.exists(it["path"])):
                     continue
+                if kind == "files":
+                    paths = it.get("paths")
+                    it["paths"] = [p for p in paths if isinstance(p, str)] \
+                        if isinstance(paths, list) else []
+                    if not it["paths"]:
+                        continue
+                iid = _safe_int(it.get("id"))
+                if iid <= 0 or iid in seen_ids:
+                    iid = max(seen_ids or {0}) + 1
+                it["id"] = iid
+                seen_ids.add(iid)
                 out.append(it)
             self.items = out
-            self.next_id = int(raw.get("next_id", 1)) if isinstance(raw, dict) else 1
-            top = max([int(it.get("id", 0)) for it in self.items] or [0])
+            self.next_id = _safe_int(raw.get("next_id"), 1) if isinstance(raw, dict) else 1
+            top = max([_safe_int(it.get("id")) for it in self.items] or [0])
             if self.next_id <= top:
                 self.next_id = top + 1
         except FileNotFoundError:
@@ -164,7 +214,7 @@ class History:
             return ("t", item.get("text"))
         if item["kind"] == "files":
             return ("f", tuple(item.get("paths") or ()))
-        return ("i", item.get("path"))
+        return ("i", item.get("hash") or item.get("path"))
 
     def _insert(self, item, max_items):
         key = self._dedupe_key(item)
@@ -172,6 +222,7 @@ class History:
             if self._dedupe_key(it) == key:
                 if idx == 0:
                     it["ts"] = item["ts"]
+                    self.save()
                     return None
                 self.items.pop(idx)
                 it["ts"] = item["ts"]
@@ -186,6 +237,9 @@ class History:
             # 超上限自动裁剪时，收藏和钉住的都不删
             favs = [it for it in self.items[max_items:]
                     if it.get("fav") or it.get("pinned")]
+            for it in self.items[max_items:]:
+                if it not in favs:
+                    self._drop_media(it)   # 裁掉的图片文件一起删，不留孤儿
             self.items = keep + favs
         self.save()
         return item
@@ -197,15 +251,20 @@ class History:
         return self._insert({"kind": "text", "text": text, "ts": time.time(),
                              "fav": False, "pinned": False, "src": src}, max_items)
 
-    def add_image(self, pil_img, max_items=300, src="pc", caption=None):
+    def add_image(self, pil_img, max_items=300, src="pc", caption=None, img_hash=None):
         if pil_img is None:
             return None
+        if img_hash:
+            for it in self.items:
+                if it.get("kind") == "image" and it.get("hash") == img_hash:
+                    return self._insert(dict(it, ts=time.time()), max_items)
         os.makedirs(self.media_dir, exist_ok=True)
         name = "img_%s_%s.png" % (time.strftime("%Y%m%d_%H%M%S"), __import__("secrets").token_hex(4))
         path = os.path.join(self.media_dir, name)
         pil_img.convert("RGB").save(path, "PNG")
         w, h = pil_img.size
         return self._insert({"kind": "image", "path": path, "w": w, "h": h,
+                             "hash": img_hash or "",
                              "text": caption or ("图片 %d×%d" % (w, h)),
                              "ts": time.time(), "fav": False, "pinned": False, "src": src}, max_items)
 
@@ -297,14 +356,27 @@ class Snippets:
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
+            if not isinstance(raw, dict):
+                _backup_corrupt(self.path)
+                self.groups = [{"name": g, "items": []} for g in DEFAULT_GROUPS]
+                return
             groups = []
-            for g in raw.get("groups", []):
-                if not isinstance(g, dict) or not g.get("name"):
+            for g in raw.get("groups", []) if isinstance(raw.get("groups"), list) else []:
+                if not isinstance(g, dict) or not isinstance(g.get("name"), str) \
+                        or not g["name"]:
                     continue
-                items = [i for i in g.get("items", []) if isinstance(i, dict) and i.get("text")]
+                items = []
+                for i in g.get("items", []) if isinstance(g.get("items"), list) else []:
+                    if not isinstance(i, dict) or not isinstance(i.get("text"), str) \
+                            or not i["text"]:
+                        continue
+                    i["title"] = i["title"] if isinstance(i.get("title"), str) \
+                        else i["text"][:12]
+                    i["id"] = _safe_int(i.get("id"))
+                    items.append(i)
                 groups.append({"name": g["name"], "items": items})
             self.groups = groups
-            self.next_id = int(raw.get("next_id", 1))
+            self.next_id = _safe_int(raw.get("next_id"), 1)
             self._fix_ids()
         except FileNotFoundError:
             self.groups = [{"name": g, "items": []} for g in DEFAULT_GROUPS]
@@ -316,7 +388,7 @@ class Snippets:
         top = 0
         for g in self.groups:
             for i in g["items"]:
-                top = max(top, int(i.get("id", 0)))
+                top = max(top, _safe_int(i.get("id")))
         if self.next_id <= top:
             self.next_id = top + 1
 

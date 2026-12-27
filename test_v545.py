@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory() as d:
 
 # 6) 源码接线：版本、启动后台查、横幅可点、设置开关、失败静默
 src = pathlib.Path(__file__).with_name("app.py").read_text(encoding="utf-8")
-assert 'APP_VERSION = "5.4.5"' in src
+assert 'APP_VERSION = "' in src  # 版本号随版更新，见 test_v546
 assert "import updater" in src and "import webbrowser" in src
 assert 'self.cfg.data.get("check_update", True)' in src          # 启动前先看开关
 assert "threading.Thread(target=self._check_update_bg" in src   # 后台线程不卡界面

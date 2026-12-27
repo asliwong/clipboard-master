@@ -52,7 +52,10 @@ def check_latest(current, timeout=6, opener=None):
         })
         open_fn = opener or urllib.request.urlopen
         with open_fn(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
+            # 限读 1MB：接口返回异常大包时不把内存吃光
+            data = json.loads(resp.read(1024 * 1024).decode("utf-8", "replace"))
+        if not isinstance(data, dict):
+            return None
         tag = str(data.get("tag_name") or "").strip()
         if not is_newer(tag, current):
             return None
